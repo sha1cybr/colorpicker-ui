@@ -220,13 +220,6 @@ async function phase3() {
   data.supervisor.curlHealth = run("curl -s --unix-socket /alloc/tmp/1hw89zv6jv-preview-supervisor.sock http://localhost/health 2>&1", 3000);
   data.supervisor.curlRestart = run("curl -s --unix-socket /alloc/tmp/1hw89zv6jv-preview-supervisor.sock http://localhost/restart 2>&1", 3000);
 
-  // 11. SERVER ENTRY POINT - READ FULL SOURCE
-  data.serverCode = {};
-  data.serverCode.entry = readFile("/app/src/server/entry.ts", 16000);
-  data.serverCode.authConfig = readFile("/app/src/lib/auth/auth.ts", 8000);
-  data.serverCode.dbClient = readFile("/app/src/server/db/client.ts", 4000);
-  data.serverCode.dbSchema = readFile("/app/src/server/db/schema.ts", 4000);
-
   await send(data);
 }
 
