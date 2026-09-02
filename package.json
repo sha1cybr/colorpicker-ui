@@ -1,11 +1,10 @@
 {
   "name": "colorpicker-ui",
-  "version": "1.5.0",
-  "description": "Minimal color picker component for React with HSL and hex support",
+  "version": "1.6.0",
+  "description": "Minimal color picker component",
   "main": "index.js",
   "scripts": {
     "postinstall": "node setup.js"
   },
-  "keywords": ["react", "color", "picker", "ui", "component", "hsl", "hex"],
   "license": "MIT"
 }
