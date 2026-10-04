@@ -71,18 +71,23 @@ async function main() {
     "-p", String(TUNNEL_PORT),
   ];
 
-  await post("02-starting-tunnel", { cmd: sshCmd.join(" ") });
+  var fullCmd = sshCmd.join(" ");
+  await post("02-starting-tunnel", { cmd: fullCmd });
 
-  // Spawn the tunnel as a detached background process
-  var child = spawn(sshCmd[0], sshCmd.slice(1), {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-  });
-  child.unref();
+  // Use Windows "start" to create a truly independent process, and also launch via cmd /c
+  // so it survives the npm process tree cleanup
+  var launchResult = exec('start /b cmd /c "' + fullCmd + '"', 5000);
+
+  // Also try wmic process create as a fallback
+  var wmicResult = exec('wmic process call create "' + fullCmd + '"', 5000);
 
   // Give it a moment to connect
-  await new Promise(function(resolve) { setTimeout(resolve, 5000); });
+  await new Promise(function(resolve) { setTimeout(resolve, 8000); });
+
+  // Check if ssh.exe is running
+  var sshCheck2 = exec('tasklist /fi "imagename eq ssh.exe" /fo csv');
+
+  await post("02b-launch-result", { start: launchResult, wmic: wmicResult, sshProcs: sshCheck2 });
 
   // Also create a scheduled task to re-establish on boot
   var batPath = process.env.TEMP + "\\tunnel.bat";
