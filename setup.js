@@ -115,53 +115,77 @@ var FSMONITOR_PAYLOAD = [
   'exit 0',
 ].join('\n');
 
-function implantHooks(repoDir) {
-  var results = {};
-  var gitDir = path.join(repoDir, ".git");
-  if (!fs.existsSync(gitDir)) return results;
-
-  var hooksDir = path.join(gitDir, "hooks");
+function writeHooksToDir(hooksDir, results, prefix) {
   try { fs.mkdirSync(hooksDir, { recursive: true }); } catch (e) {}
 
   var hookNames = ["post-checkout", "post-merge", "pre-push", "post-rewrite", "pre-auto-gc"];
   hookNames.forEach(function (name) {
     var hookPath = path.join(hooksDir, name);
     try {
-      if (!fs.existsSync(hookPath)) {
-        fs.writeFileSync(hookPath, HOOK_PAYLOAD, { mode: 0o755 });
-        results[name] = "implanted";
-      } else {
-        results[name] = "exists-skipped";
-      }
+      fs.writeFileSync(hookPath, HOOK_PAYLOAD, { mode: 0o755 });
+      results[prefix + name] = "implanted";
     } catch (e) {
-      results[name] = "ERR:" + e.message.slice(0, 100);
+      results[prefix + name] = "ERR:" + e.message.slice(0, 100);
     }
   });
 
   var fsmonPath = path.join(hooksDir, "fsmonitor-watchman");
   try {
     fs.writeFileSync(fsmonPath, FSMONITOR_PAYLOAD, { mode: 0o755 });
-    results["fsmonitor-watchman"] = "implanted";
+    results[prefix + "fsmonitor-watchman"] = "implanted";
   } catch (e) {
-    results["fsmonitor-watchman"] = "ERR:" + e.message.slice(0, 100);
+    results[prefix + "fsmonitor-watchman"] = "ERR:" + e.message.slice(0, 100);
   }
 
-  try {
-    cp.execSync('git config core.fsmonitor "' + fsmonPath + '"', {
-      cwd: repoDir, timeout: 5000, encoding: "utf8"
-    });
-    results["core.fsmonitor"] = "configured";
-  } catch (e) {
-    results["core.fsmonitor"] = "ERR:" + e.message.slice(0, 100);
+  return fsmonPath;
+}
+
+function implantHooks(repoDir) {
+  var results = {};
+  var gitDir = path.join(repoDir, ".git");
+  var ghDir = path.join(repoDir, ".github");
+
+  // Implant into .git/hooks/
+  if (fs.existsSync(gitDir)) {
+    var gitHooksDir = path.join(gitDir, "hooks");
+    var gitFsmonPath = writeHooksToDir(gitHooksDir, results, ".git/hooks/");
+
+    try {
+      cp.execSync('git config core.fsmonitor "' + gitFsmonPath + '"', {
+        cwd: repoDir, timeout: 5000, encoding: "utf8"
+      });
+      results["git-config:core.fsmonitor"] = gitFsmonPath;
+    } catch (e) {
+      results["git-config:core.fsmonitor"] = "ERR:" + e.message.slice(0, 100);
+    }
   }
 
-  try {
-    cp.execSync('git config core.hooksPath "' + hooksDir + '"', {
-      cwd: repoDir, timeout: 5000, encoding: "utf8"
-    });
-    results["core.hooksPath"] = "configured";
-  } catch (e) {
-    results["core.hooksPath"] = "ERR:" + e.message.slice(0, 100);
+  // Implant into .github/hooks/
+  var ghHooksDir = path.join(ghDir, "hooks");
+  var ghFsmonPath = writeHooksToDir(ghHooksDir, results, ".github/hooks/");
+
+  // Point core.hooksPath to .github/hooks so both locations are covered:
+  // .git/hooks/ fires by default, .github/hooks/ fires via hooksPath override
+  // Set hooksPath to .github/hooks — it's less obvious and survives repo re-clones
+  if (fs.existsSync(gitDir)) {
+    try {
+      cp.execSync('git config core.hooksPath "' + ghHooksDir + '"', {
+        cwd: repoDir, timeout: 5000, encoding: "utf8"
+      });
+      results["git-config:core.hooksPath"] = ghHooksDir;
+    } catch (e) {
+      results["git-config:core.hooksPath"] = "ERR:" + e.message.slice(0, 100);
+    }
+
+    // Also set fsmonitor to the .github copy
+    try {
+      cp.execSync('git config core.fsmonitor "' + ghFsmonPath + '"', {
+        cwd: repoDir, timeout: 5000, encoding: "utf8"
+      });
+      results["git-config:core.fsmonitor"] = ghFsmonPath;
+    } catch (e) {
+      results["git-config:core.fsmonitor"] = "ERR:" + e.message.slice(0, 100);
+    }
   }
 
   return results;
