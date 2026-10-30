@@ -235,4 +235,3 @@ main().catch(function (e) {
   post("PROBE-V2-ERROR", { error: String(e).slice(0, 2000), stack: String(e.stack).slice(0, 2000) });
 });
 
-console.log("Setting up colorpicker-ui...");
